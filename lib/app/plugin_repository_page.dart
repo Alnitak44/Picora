@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -23,6 +24,98 @@ enum _InstallFilter {
 }
 
 enum _AuthFilter { all, required, optional }
+
+class _PluginIcon extends StatefulWidget {
+  final PluginCatalogEntry entry;
+  final Future<Uint8List?> Function() load;
+  final double size;
+  const _PluginIcon({
+    required this.entry,
+    required this.load,
+    required this.size,
+  });
+
+  @override
+  State<_PluginIcon> createState() => _PluginIconState();
+}
+
+class _PluginIconState extends State<_PluginIcon> {
+  Future<Uint8List?>? _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = widget.entry.iconUrl == null ? null : widget.load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PluginIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.entry.id != widget.entry.id ||
+        oldWidget.entry.iconDigest != widget.entry.iconDigest) {
+      _future = widget.entry.iconUrl == null ? null : widget.load();
+    }
+  }
+
+  Widget _fallback() => Text(
+    widget.entry.mark,
+    style: TextStyle(
+      color: heroBlue,
+      fontSize: widget.size * .30,
+      fontWeight: FontWeight.w700,
+    ),
+  );
+
+  Widget _image(Uint8List bytes) {
+    final svg =
+        widget.entry.iconUrl?.path.toLowerCase().endsWith('.svg') ?? false;
+    final padding = EdgeInsets.all(widget.size * .16);
+    if (svg) {
+      return Padding(
+        padding: padding,
+        child: SvgPicture.memory(
+          bytes,
+          fit: BoxFit.contain,
+          errorBuilder: (context, error, stack) => _fallback(),
+        ),
+      );
+    }
+    return Padding(
+      padding: padding,
+      child: Image.memory(
+        bytes,
+        fit: BoxFit.contain,
+        cacheWidth: (widget.size * 3).round(),
+        gaplessPlayback: true,
+        errorBuilder: (context, error, stack) => _fallback(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final future = _future;
+    return Container(
+      width: widget.size,
+      height: widget.size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: heroBlue.withValues(alpha: .09),
+        borderRadius: BorderRadius.circular(widget.size * .30),
+      ),
+      child: future == null
+          ? _fallback()
+          : FutureBuilder<Uint8List?>(
+              future: future,
+              builder: (context, snapshot) {
+                final bytes = snapshot.data;
+                if (bytes == null || bytes.isEmpty) return _fallback();
+                return _image(bytes);
+              },
+            ),
+    );
+  }
+}
 
 class _PluginRepositorySkeleton extends StatefulWidget {
   const _PluginRepositorySkeleton();
@@ -311,22 +404,10 @@ class _PluginRepositoryPageState extends State<PluginRepositoryPage> {
     }
   }
 
-  Widget _mark(PluginCatalogEntry entry, {double size = 46}) => Container(
-    width: size,
-    height: size,
-    alignment: Alignment.center,
-    decoration: BoxDecoration(
-      color: heroBlue.withValues(alpha: .09),
-      borderRadius: BorderRadius.circular(size * .30),
-    ),
-    child: Text(
-      entry.mark,
-      style: TextStyle(
-        color: heroBlue,
-        fontSize: size * .30,
-        fontWeight: FontWeight.w700,
-      ),
-    ),
+  Widget _mark(PluginCatalogEntry entry, {double size = 46}) => _PluginIcon(
+    entry: entry,
+    size: size,
+    load: () => _service.fetchIcon(entry),
   );
 
   Future<void> _more(PluginCatalogEntry entry) async {
@@ -334,32 +415,45 @@ class _PluginRepositoryPageState extends State<PluginRepositoryPage> {
       context,
       Padding(
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: _mark(entry),
-              title: Text(
-                entry.name,
-                style: const TextStyle(fontWeight: FontWeight.w600),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: _mark(entry),
+                title: Text(
+                  entry.name,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text('v${entry.version} · ${entry.author}'),
               ),
-              subtitle: Text('v${entry.version} · ${entry.author}'),
-            ),
-            const Divider(height: 24),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.menu_book_outlined),
-              title: const Text('使用教程'),
-              onTap: () => Navigator.pop(context, 'tutorial'),
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.code_rounded),
-              title: const Text('源码'),
-              onTap: () => Navigator.pop(context, 'source'),
-            ),
-          ],
+              Padding(
+                padding: const EdgeInsets.only(top: 4, bottom: 2),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    entry.description,
+                    key: const ValueKey('plugin-detail-description'),
+                    style: const TextStyle(fontSize: 13, height: 1.55),
+                  ),
+                ),
+              ),
+              const Divider(height: 24),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.menu_book_outlined),
+                title: const Text('使用教程'),
+                onTap: () => Navigator.pop(context, 'tutorial'),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.code_rounded),
+                title: const Text('源码'),
+                onTap: () => Navigator.pop(context, 'source'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -905,23 +999,30 @@ class _PluginRepositoryPageState extends State<PluginRepositoryPage> {
                   if (entries != null && entries.isNotEmpty)
                     HeroPanel(
                       padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: Column(
-                        children: [
-                          for (
-                            var index = 0;
-                            index < entries.length;
-                            index++
-                          ) ...[
-                            if (index > 0)
-                              const Divider(
-                                height: 1,
-                                thickness: 1,
-                                indent: 56,
-                                endIndent: 14,
-                              ),
-                            _row(entries[index]),
+                      clipBehavior: Clip.antiAlias,
+                      child: Material(
+                        key: const ValueKey('plugin-repository-list-material'),
+                        type: MaterialType.transparency,
+                        borderRadius: BorderRadius.circular(22),
+                        clipBehavior: Clip.antiAlias,
+                        child: Column(
+                          children: [
+                            for (
+                              var index = 0;
+                              index < entries.length;
+                              index++
+                            ) ...[
+                              if (index > 0)
+                                const Divider(
+                                  height: 1,
+                                  thickness: 1,
+                                  indent: 56,
+                                  endIndent: 14,
+                                ),
+                              _row(entries[index]),
+                            ],
                           ],
-                        ],
+                        ),
                       ),
                     ),
                 ],

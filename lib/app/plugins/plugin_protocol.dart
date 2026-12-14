@@ -1,6 +1,7 @@
 import '../diagnostics.dart';
 
 const pluginRuntimes = {'http-v1': 1, 'http-v2': 2};
+const maxCredentialTtlSeconds = 2592000;
 const pluginV2Capabilities = {
   'prepare',
   'credential-cache',
@@ -10,6 +11,8 @@ const pluginV2Capabilities = {
   'scoped-delete',
   'conditional-json-fields',
   'auth-modes',
+  'response-url-template',
+  'delete-credentials',
 };
 void pluginKeys(Map value, Set<String> allowed, String where) {
   for (final key in value.keys) {
@@ -184,6 +187,7 @@ class PluginResponseRules {
     pluginKeys(value, {
       'successStatuses',
       if (upload) ...['url', 'thumbnail', 'deleteKey'],
+      if (upload && schemaVersion == 2) ...['urlTemplate', 'thumbnailTemplate'],
       if (upload && schemaVersion == 2) 'deleteUrl',
       if (schemaVersion == 2) ...[
         'success',
@@ -273,7 +277,9 @@ class PluginCacheSpec {
     if ((path == null) == (seconds == null) ||
         path != null && (path is! String || !validPluginPath(path)) ||
         seconds != null &&
-            (seconds is! int || seconds < 1 || seconds > 86400)) {
+            (seconds is! int ||
+                seconds < 1 ||
+                seconds > maxCredentialTtlSeconds)) {
       throw const HeroFailure('cache 需要 ttlFrom 或 ttlSeconds');
     }
     final early = value['refreshBeforeSeconds'] ?? 30,
@@ -283,7 +289,7 @@ class PluginCacheSpec {
         early > 300 ||
         max is! int ||
         max < 1 ||
-        max > 86400) {
+        max > maxCredentialTtlSeconds) {
       throw const HeroFailure('缓存 TTL 或提前量无效');
     }
     return PluginCacheSpec(path as String?, seconds as int?, early, max);

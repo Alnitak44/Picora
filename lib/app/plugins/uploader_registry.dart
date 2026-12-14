@@ -367,12 +367,40 @@ class PluginHttpRuntime {
           '上传响应缺少图片链接；结果未知，请先检查图床',
         );
       }
-      final url = _absoluteUrl(raw, response.requestOptions.uri);
+      final renderedUrl = spec.urlTemplate == null
+          ? raw
+          : await context
+                .withResponse(value: raw, data: data, values: {'url': raw})
+                .render(spec.urlTemplate);
+      if (renderedUrl is! String ||
+          renderedUrl.isEmpty ||
+          renderedUrl.length > 16384) {
+        throw _problem(
+          manifest,
+          'upload',
+          configurationId,
+          'result',
+          '响应 URL 模板没有生成有效链接',
+        );
+      }
+      final url = _absoluteUrl(renderedUrl, response.requestOptions.uri);
       final thumb = spec.thumbnailPath == null
           ? null
           : readPluginPath(data, spec.thumbnailPath!);
-      final thumbnail = thumb is String && thumb.isNotEmpty
-          ? _absoluteUrl(thumb, response.requestOptions.uri)
+      final renderedThumbnail = thumb is String && thumb.isNotEmpty
+          ? await context
+                .withResponse(
+                  value: thumb,
+                  data: data,
+                  values: {'url': raw, 'thumbnail': thumb},
+                )
+                .render(spec.thumbnailTemplate ?? thumb)
+          : url;
+      final thumbnail =
+          renderedThumbnail is String &&
+              renderedThumbnail.isNotEmpty &&
+              renderedThumbnail.length <= 16384
+          ? _absoluteUrl(renderedThumbnail, response.requestOptions.uri)
           : url;
       final deleteKey = spec.deleteKeyPath == null
           ? null
@@ -619,6 +647,32 @@ class PluginHttpRuntime {
       fileBytes: const [],
       resources: manifest.schemaVersion == 1 ? manifest.resources : const {},
     );
+    if (deleteSpec.credentialSteps.isNotEmpty) {
+      final prepareSpec = [...manifest.prepare, ...?mode?.prepare];
+      final selected = prepareSpec
+          .where((step) => deleteSpec.credentialSteps.contains(step.id))
+          .toList();
+      if (selected.length != deleteSpec.credentialSteps.length) {
+        throw const HeroFailure('删除请求引用的前置步骤不存在');
+      }
+      final scope = _fingerprint({
+        'plugin': manifest.toJson(),
+        'resources': manifest.resources.map(
+          (k, v) => MapEntry(k, sha256.convert(v).toString()),
+        ),
+        'configurationId': configurationId ?? const Uuid().v4(),
+        'config': scoped,
+      });
+      await _prepare(
+        manifest,
+        selected,
+        context,
+        scope,
+        <String, _CredentialEntry>{},
+        configurationId,
+        _generation,
+      );
+    }
     final response = await _execute(
       manifest,
       deleteSpec,
@@ -980,6 +1034,8 @@ class _TemplateContext {
   final Map<String, dynamic> config, upload;
   final Map<String, Map<String, dynamic>> steps;
   final Set<String> sensitive;
+  final Map<String, dynamic> response;
+  final Object? responseValue, responseData;
   Iterable<String> get secrets => sensitive.where((s) => s.isNotEmpty);
   String sanitize(String message) {
     var result = message;
@@ -1012,6 +1068,9 @@ class _TemplateContext {
     this.resources = const {},
     Map<String, Map<String, dynamic>>? steps,
     Set<String>? sensitive,
+    this.response = const {},
+    this.responseValue,
+    this.responseData,
   }) : steps = steps ?? {},
        sensitive =
            sensitive ??
@@ -1049,6 +1108,24 @@ class _TemplateContext {
       return rendered;
     });
   }
+
+  _TemplateContext withResponse({
+    required Object? value,
+    required Object? data,
+    required Map<String, dynamic> values,
+  }) => _TemplateContext(
+    config: config,
+    upload: upload,
+    filePath: filePath,
+    fileName: fileName,
+    fileBytes: fileBytes,
+    resources: resources,
+    steps: steps,
+    sensitive: sensitive,
+    response: values,
+    responseValue: value,
+    responseData: data,
+  );
 
   Object _evaluate(String expression) {
     final function = RegExp(
@@ -1117,6 +1194,13 @@ class _TemplateContext {
     if (key == 'file.base64') return base64Encode(fileBytes);
     if (key == 'file.mime') {
       return lookupMimeType(filePath) ?? 'application/octet-stream';
+    }
+    if (key == 'value') return _clean(responseValue);
+    if (key.startsWith('response.')) {
+      final alias = key.substring(9);
+      final value = response[alias] ?? readPluginPath(responseData, alias);
+      if (value == null) throw const HeroFailure('响应模板变量不存在');
+      return _clean(value);
     }
     if (key.startsWith('steps.')) {
       final parts = key.split('.');

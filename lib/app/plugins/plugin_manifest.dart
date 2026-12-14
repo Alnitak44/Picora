@@ -246,12 +246,18 @@ class PluginBodySpec {
 
 class PluginResponseSpec extends PluginResponseRules {
   final String urlPath;
-  final String? thumbnailPath, deleteKeyPath, deleteUrlPath;
+  final String? thumbnailPath,
+      deleteKeyPath,
+      deleteUrlPath,
+      urlTemplate,
+      thumbnailTemplate;
   const PluginResponseSpec({
     required this.urlPath,
     required this.thumbnailPath,
     required this.deleteKeyPath,
     this.deleteUrlPath,
+    this.urlTemplate,
+    this.thumbnailTemplate,
     required super.successStatuses,
     super.success,
     super.errorMessagePath,
@@ -273,11 +279,30 @@ class PluginResponseSpec extends PluginResponseRules {
       return v;
     }
 
+    String? template(String key) {
+      final v = json[key];
+      if (v == null) return null;
+      if (v is! String ||
+          v.trim().isEmpty ||
+          v.length > 16384 ||
+          RegExp(r'[\x00-\x1f\x7f]').hasMatch(v)) {
+        throw HeroFailure('response.$key 模板无效');
+      }
+      return v;
+    }
+
+    final thumbnailPath = path('thumbnail');
+    final thumbnailTemplate = template('thumbnailTemplate');
+    if (thumbnailTemplate != null && thumbnailPath == null) {
+      throw const HeroFailure('response.thumbnailTemplate 需要同时声明 thumbnail 路径');
+    }
     return PluginResponseSpec(
       urlPath: path('url', required: true)!,
-      thumbnailPath: path('thumbnail'),
+      thumbnailPath: thumbnailPath,
       deleteKeyPath: path('deleteKey'),
       deleteUrlPath: path('deleteUrl'),
+      urlTemplate: template('urlTemplate'),
+      thumbnailTemplate: thumbnailTemplate,
       successStatuses: rules.successStatuses,
       success: rules.success,
       errorMessagePath: rules.errorMessagePath,
@@ -291,6 +316,8 @@ class PluginResponseSpec extends PluginResponseRules {
     if (thumbnailPath != null) 'thumbnail': thumbnailPath,
     if (deleteKeyPath != null) 'deleteKey': deleteKeyPath,
     if (deleteUrlPath != null) 'deleteUrl': deleteUrlPath,
+    if (urlTemplate != null) 'urlTemplate': urlTemplate,
+    if (thumbnailTemplate != null) 'thumbnailTemplate': thumbnailTemplate,
   };
 }
 
@@ -503,6 +530,7 @@ class PluginRequestSpec {
   final PluginResponseSpec? response;
   final PluginResponseRules responseRules;
   final PluginCredentialRefresh? refreshCredentials;
+  final List<String> credentialSteps;
   final bool followRedirects;
   final int timeoutSeconds, maxRedirects;
   const PluginRequestSpec({
@@ -518,6 +546,7 @@ class PluginRequestSpec {
     required this.timeoutSeconds,
     this.maxRedirects = 5,
     this.refreshCredentials,
+    this.credentialSteps = const [],
   });
   factory PluginRequestSpec.fromJson(
     Object? value, {
@@ -536,6 +565,7 @@ class PluginRequestSpec {
       'response',
       'followRedirects',
       'timeoutSeconds',
+      if (schemaVersion == 2) 'credentials',
       if (schemaVersion == 2) ...['maxRedirects', 'refreshCredentials'],
     }, '请求');
     final method = (value['method']?.toString() ?? (prepare ? 'GET' : 'POST'))
@@ -588,6 +618,28 @@ class PluginRequestSpec {
     if (value.containsKey('followRedirects') &&
         value['followRedirects'] is! bool) {
       throw const HeroFailure('followRedirects 必须是布尔值');
+    }
+    final credentials = value['credentials'];
+    final credentialSteps = <String>[];
+    if (credentials != null) {
+      if (upload || prepare) {
+        throw const HeroFailure('credentials 仅用于删除请求');
+      }
+      if (credentials is! Map) throw const HeroFailure('credentials 必须是对象');
+      pluginKeys(credentials, {'steps'}, 'credentials');
+      final steps = credentials['steps'];
+      if (steps is! List ||
+          steps.isEmpty ||
+          steps.length > 4 ||
+          steps.any(
+            (id) =>
+                id is! String ||
+                !RegExp(r'^[A-Za-z][A-Za-z0-9_]{0,39}$').hasMatch(id),
+          ) ||
+          steps.toSet().length != steps.length) {
+        throw const HeroFailure('credentials.steps 需要 1–4 个唯一前置步骤 ID');
+      }
+      credentialSteps.addAll(steps.cast<String>());
     }
     final body = PluginBodySpec.fromJson(value['body'], upload: upload);
     if (body.conditionalFields.isNotEmpty && (!prepare || schemaVersion != 2)) {
@@ -645,6 +697,7 @@ class PluginRequestSpec {
       refreshCredentials: value['refreshCredentials'] == null
           ? null
           : PluginCredentialRefresh.fromJson(value['refreshCredentials']),
+      credentialSteps: List.unmodifiable(credentialSteps),
     );
   }
   Map<String, dynamic> toJson() => {
@@ -659,6 +712,7 @@ class PluginRequestSpec {
       'errors': errorMessages.map((k, v) => MapEntry('$k', v)),
     if (body.type != 'none') 'body': body.toJson(),
     'response': responseRules.toJson(),
+    if (credentialSteps.isNotEmpty) 'credentials': {'steps': credentialSteps},
     if (refreshCredentials != null)
       'refreshCredentials': refreshCredentials!.toJson(),
   };
@@ -755,6 +809,7 @@ class PicoraPluginManifest {
         )) {
       throw const HeroFailure('插件要求的能力不受当前客户端支持');
     }
+    final capabilities = requires.cast<String>().toSet();
     final id = json['id']?.toString().trim().toLowerCase() ?? '';
     if (!RegExp(r'^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$').hasMatch(id) ||
         id.length > 80) {
@@ -875,7 +930,7 @@ class PicoraPluginManifest {
         (step) => step.request.body.conditionalFields.isNotEmpty,
       );
       if (conditionalSteps.isEmpty) return;
-      if (!requires.contains('conditional-json-fields')) {
+      if (!capabilities.contains('conditional-json-fields')) {
         throw const HeroFailure('条件 JSON 字段需要声明 conditional-json-fields 能力');
       }
       for (final step in conditionalSteps) {
@@ -900,6 +955,7 @@ class PicoraPluginManifest {
       Set<String> configKeys,
     ) {
       final local = <String, Set<String>>{};
+      final previous = <PluginPrepareSpec>[];
       for (final step in steps) {
         if (local.containsKey(step.id)) {
           throw const HeroFailure('前置请求 ID 重复');
@@ -912,14 +968,16 @@ class PicoraPluginManifest {
           operation: 'prepare',
           schemaVersion: schemaVersion,
         );
+        _validateSensitiveHeaders(step.request, previous);
         local[step.id] = step.request.responseRules.exports.keys.toSet();
+        previous.add(step);
       }
       available.addAll(local);
     }
 
     validatePrepare(prepare, keys);
     if (authModes.isNotEmpty) {
-      if (!requires.contains('auth-modes')) {
+      if (!capabilities.contains('auth-modes')) {
         throw const HeroFailure('多鉴权方式需要声明 auth-modes 能力');
       }
       if (authModes.map((mode) => mode.id).toSet().length != authModes.length) {
@@ -945,14 +1003,42 @@ class PicoraPluginManifest {
           )
         : authModes.first.upload;
     if (authModes.isEmpty) {
+      final uploadJson = upload.toJson();
+      final urlTemplate = upload.response?.urlTemplate;
+      final thumbnailTemplate = upload.response?.thumbnailTemplate;
+      if (urlTemplate != null || thumbnailTemplate != null) {
+        if (schemaVersion != 2 ||
+            !capabilities.contains('response-url-template')) {
+          throw const HeroFailure('响应 URL 模板需要声明 response-url-template 能力');
+        }
+        _validatePluginTemplates(
+          {
+            if (urlTemplate != null) 'urlTemplate': urlTemplate,
+            if (thumbnailTemplate != null)
+              'thumbnailTemplate': thumbnailTemplate,
+          },
+          keys,
+          available,
+          resources,
+          operation: 'response',
+          schemaVersion: schemaVersion,
+        );
+      }
+      final responseJson = uploadJson['response'];
+      if (responseJson is Map) {
+        responseJson
+          ..remove('urlTemplate')
+          ..remove('thumbnailTemplate');
+      }
       _validatePluginTemplates(
-        upload.toJson(),
+        uploadJson,
         keys,
         available,
         resources,
         operation: 'upload',
         schemaVersion: schemaVersion,
       );
+      _validateSensitiveHeaders(upload, prepare);
       if (upload.refreshCredentials != null &&
           upload.refreshCredentials!.steps.any(
             (id) => !prepare.any((step) => step.id == id && step.cache != null),
@@ -978,14 +1064,31 @@ class PicoraPluginManifest {
       if (delete.refreshCredentials != null) {
         throw const HeroFailure('删除操作不能自动重试');
       }
+      if (delete.credentialSteps.isNotEmpty) {
+        if (!capabilities.contains('delete-credentials')) {
+          throw const HeroFailure('删除凭证需要声明 delete-credentials 能力');
+        }
+        if (delete.credentialSteps.any(
+          (id) => !prepare.any((step) => step.id == id),
+        )) {
+          throw const HeroFailure('删除请求引用了不存在的前置步骤');
+        }
+      }
       _validatePluginTemplates(
         delete.toJson(),
         keys,
-        const {},
+        {
+          for (final step in delete.credentialSteps)
+            step: prepare
+                .where((item) => item.id == step)
+                .expand((item) => item.request.responseRules.exports.keys)
+                .toSet(),
+        },
         resources,
         operation: 'delete',
         schemaVersion: schemaVersion,
       );
+      _validateSensitiveHeaders(delete, prepare);
       if (schemaVersion == 2 && !_hasDeleteReference(delete.toJson())) {
         throw const HeroFailure('删除必须使用单张图片的删除凭证或链接');
       }
@@ -1009,14 +1112,41 @@ class PicoraPluginManifest {
             .toSet();
       }
       validateConditionalFields(mode.prepare, [...fields, ...mode.fields]);
+      final urlTemplate = mode.upload.response?.urlTemplate;
+      final thumbnailTemplate = mode.upload.response?.thumbnailTemplate;
+      if (urlTemplate != null || thumbnailTemplate != null) {
+        if (!capabilities.contains('response-url-template')) {
+          throw const HeroFailure('响应 URL 模板需要声明 response-url-template 能力');
+        }
+        _validatePluginTemplates(
+          {
+            if (urlTemplate != null) 'urlTemplate': urlTemplate,
+            if (thumbnailTemplate != null)
+              'thumbnailTemplate': thumbnailTemplate,
+          },
+          modeKeys,
+          modeAvailable,
+          resources,
+          operation: 'response',
+          schemaVersion: schemaVersion,
+        );
+      }
+      final uploadJson = mode.upload.toJson();
+      final responseJson = uploadJson['response'];
+      if (responseJson is Map) {
+        responseJson
+          ..remove('urlTemplate')
+          ..remove('thumbnailTemplate');
+      }
       _validatePluginTemplates(
-        mode.upload.toJson(),
+        uploadJson,
         modeKeys,
         modeAvailable,
         resources,
         operation: 'upload',
         schemaVersion: schemaVersion,
       );
+      _validateSensitiveHeaders(mode.upload, [...prepare, ...mode.prepare]);
       if (mode.upload.refreshCredentials != null &&
           mode.upload.refreshCredentials!.steps.any(
             (id) =>
@@ -1032,14 +1162,31 @@ class PicoraPluginManifest {
         if (!permissions.deleteUploadedFile) {
           throw const HeroFailure('需要显式 deleteUploadedFile 权限');
         }
+        if (mode.delete!.credentialSteps.isNotEmpty) {
+          if (!capabilities.contains('delete-credentials')) {
+            throw const HeroFailure('删除凭证需要声明 delete-credentials 能力');
+          }
+          if (mode.delete!.credentialSteps.any(
+            (id) => ![...prepare, ...mode.prepare].any((step) => step.id == id),
+          )) {
+            throw const HeroFailure('删除请求引用了不存在的前置步骤');
+          }
+        }
         _validatePluginTemplates(
           mode.delete!.toJson(),
           modeKeys,
-          const {},
+          {
+            for (final step in mode.delete!.credentialSteps)
+              step: [...prepare, ...mode.prepare]
+                  .where((item) => item.id == step)
+                  .expand((item) => item.request.responseRules.exports.keys)
+                  .toSet(),
+          },
           resources,
           operation: 'delete',
           schemaVersion: schemaVersion,
         );
+        _validateSensitiveHeaders(mode.delete!, [...prepare, ...mode.prepare]);
         if (!_hasDeleteReference(mode.delete!.toJson())) {
           throw const HeroFailure('删除必须使用单张图片的删除凭证或链接');
         }
@@ -1212,6 +1359,7 @@ void _validatePluginTemplates(
   required String operation,
   required int schemaVersion,
 }) {
+  final credentialDelete = operation == 'delete' && available.isNotEmpty;
   if (node is Map) {
     for (final value in node.values) {
       _validatePluginTemplates(
@@ -1254,11 +1402,13 @@ void _validatePluginTemplates(
             {'time.millis', 'time.unix'}.contains(ref) ||
             ref.startsWith('config.') &&
                 keys.contains(ref.substring(7)) &&
-                !(schemaVersion == 2 && operation == 'delete') ||
+                (operation != 'delete' || credentialDelete) ||
+            operation == 'response' &&
+                (ref == 'value' || ref.startsWith('response.')) ||
             parts.length == 3 &&
                 parts[0] == 'steps' &&
                 (available[parts[1]]?.contains(parts[2]) ?? false) &&
-                operation != 'delete' ||
+                (operation != 'delete' || credentialDelete) ||
             ref.startsWith('file.') &&
                 operation == 'upload' &&
                 {
@@ -1277,8 +1427,37 @@ void _validatePluginTemplates(
                 }.contains(ref) ||
             ref.startsWith('assets/') &&
                 resources.containsKey(ref) &&
-                !(schemaVersion == 2 && operation == 'delete');
+                !(schemaVersion == 2 && operation == 'delete') &&
+                operation != 'response';
         if (!valid) throw const HeroFailure('模板引用了未声明或越权的变量');
+      }
+    }
+  }
+}
+
+void _validateSensitiveHeaders(
+  PluginRequestSpec request,
+  Iterable<PluginPrepareSpec> steps,
+) {
+  final exports = <String, Map<String, PluginExportSpec>>{
+    for (final step in steps) step.id: step.request.responseRules.exports,
+  };
+  final sensitive = RegExp(
+    r'(^|[-_])(authorization|cookie|token|api[-_]?key|secret|auth)([-_]|$)',
+    caseSensitive: false,
+  );
+  for (final entry in request.headers.entries) {
+    if (!sensitive.hasMatch(entry.key.trim())) continue;
+    final value = entry.value;
+    if (value is! String) continue;
+    for (final match in RegExp(r'\$\{([^}]+)\}').allMatches(value)) {
+      for (final ref in RegExp(
+        r'\bsteps\.([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*)\b',
+      ).allMatches(match.group(1)!)) {
+        final export = exports[ref.group(1)]?[ref.group(2)];
+        if (export != null && !export.secret) {
+          throw HeroFailure('${entry.key} 请求头只能引用 secret 导出');
+        }
       }
     }
   }

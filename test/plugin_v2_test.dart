@@ -285,6 +285,77 @@ Map<String, dynamic> authModesProgram() => {
   ],
 };
 
+Map<String, dynamic> responseTemplateProgram() {
+  final p = program();
+  (p['requires'] as List).add('response-url-template');
+  p['config'] = [
+    {'key': 'cdnBase', 'label': 'CDN 地址', 'type': 'text', 'required': true},
+  ];
+  p['upload']['response']['url'] = 'data.filename';
+  p['upload']['response']['urlTemplate'] =
+      r'${normalizeBaseUrl(config.cdnBase)}/${response.url}';
+  return p;
+}
+
+Map<String, dynamic> deleteCredentialProgram() {
+  final p = program();
+  p['requires'] = [
+    ...(p['requires'] as List),
+    'delete-credentials',
+    'scoped-delete',
+  ];
+  p['permissions']['network'] = ['config.baseUrl'];
+  p['permissions']['deleteUploadedFile'] = true;
+  p['config'] = [
+    {'key': 'baseUrl', 'label': '图床地址', 'type': 'text', 'required': true},
+  ];
+  p['prepare'] = [
+    {
+      'id': 'login',
+      'method': 'GET',
+      'url': r'${normalizeBaseUrl(config.baseUrl)}/login',
+      'response': {
+        'successStatuses': [200],
+        'success': {'path': 'ok', 'equals': true},
+        'errorMessage': 'message',
+        'exports': {
+          'token': {'path': 'token', 'type': 'string', 'secret': true},
+        },
+      },
+      'cache': {'ttlSeconds': 3600},
+    },
+  ];
+  p['upload'] = {
+    'method': 'POST',
+    'url': r'${normalizeBaseUrl(config.baseUrl)}/upload',
+    'body': {'type': 'multipart', 'fileField': 'image'},
+    'response': {
+      'url': 'url',
+      'successStatuses': [200],
+      'success': {'path': 'ok', 'equals': true},
+      'errorMessage': 'message',
+      'deleteKey': 'deleteKey',
+    },
+  };
+  p['delete'] = {
+    'method': 'DELETE',
+    'url': r'${normalizeBaseUrl(config.baseUrl)}/images/${upload.deleteKey}',
+    'headers': {'Authorization': r'Bearer ${steps.login.token}'},
+    'body': {
+      'type': 'json',
+      'fields': {'key': r'${upload.deleteKey}'},
+    },
+    'credentials': {
+      'steps': ['login'],
+    },
+    'response': {
+      'success': {'path': 'ok', 'equals': true},
+      'errorMessage': 'message',
+    },
+  };
+  return p;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
@@ -1410,5 +1481,200 @@ void main() {
     reject((p) => p['config'][0]['input']['allow'] = '');
     reject((p) => p['config'][0]['input']['allow'] = '[a-z]+');
     reject((p) => p['config'][0]['input']['message'] = 'x' * 81);
+  });
+
+  test(
+    'response URL templates resolve config and parsed response values',
+    () async {
+      final p = responseTemplateProgram();
+      final plugin = manifest(p);
+      expect(
+        plugin.toJson()['upload']['response']['urlTemplate'],
+        r'${normalizeBaseUrl(config.cdnBase)}/${response.url}',
+      );
+      final runtime = PluginHttpRuntime(
+        dio: transport((o) {
+          if (o.method == 'GET') return reply(o, credentials('ticket'));
+          return reply(o, {
+            'ok': true,
+            'data': {'filename': '2026/photo.png'},
+          });
+        }),
+      );
+      final result = await upload(
+        runtime,
+        plugin: plugin,
+        config: {'cdnBase': 'https://cdn.example.test/'},
+      );
+      expect(result[2], 'https://cdn.example.test/2026/photo.png');
+
+      final missingCapability = responseTemplateProgram();
+      (missingCapability['requires'] as List).remove('response-url-template');
+      expect(() => manifest(missingCapability), throwsA(isA<HeroFailure>()));
+
+      final missingConfig = responseTemplateProgram();
+      missingConfig['upload']['response']['urlTemplate'] =
+          r'${config.missing}/${response.url}';
+      expect(() => manifest(missingConfig), throwsA(isA<HeroFailure>()));
+    },
+  );
+
+  test(
+    'delete credentials reuse prepare cache and allow config and steps',
+    () async {
+      final plugin = manifest(deleteCredentialProgram());
+      var logins = 0;
+      final runtime = PluginHttpRuntime(
+        dio: transport((o) {
+          if (o.uri.path == '/login') {
+            logins++;
+            return reply(o, credentials('ticket'));
+          }
+          if (o.uri.path == '/upload') {
+            return reply(o, {
+              'ok': true,
+              'url': 'https://img.example.test/p.png',
+              'deleteKey': 'one-image',
+            });
+          }
+          expect(o.method, 'DELETE');
+          expect(o.headers['Authorization'], 'Bearer ticket');
+          expect((o.data as Map)['key'], 'one-image');
+          return reply(o, {'ok': true});
+        }),
+      );
+      final config = {'baseUrl': 'https://api.example.test'};
+      final uploaded = await upload(
+        runtime,
+        plugin: plugin,
+        config: config,
+        group: 'delete-credentials',
+      );
+      expect(logins, 1);
+      await runtime.delete(
+        plugin,
+        deleteMap: {'pictureKey': uploaded[3]},
+        config: config,
+        configurationId: 'delete-credentials',
+        allowCloudDelete: true,
+      );
+      expect(logins, 1);
+
+      runtime.clearCredentials();
+      await runtime.delete(
+        plugin,
+        deleteMap: {'pictureKey': uploaded[3]},
+        config: config,
+        configurationId: 'delete-credentials',
+        allowCloudDelete: true,
+      );
+      expect(logins, 2);
+    },
+  );
+
+  test('delete credentials are explicit and require their capability', () {
+    final missingCapability = deleteCredentialProgram();
+    (missingCapability['requires'] as List).remove('delete-credentials');
+    expect(() => manifest(missingCapability), throwsA(isA<HeroFailure>()));
+
+    final missingSteps = deleteCredentialProgram();
+    missingSteps['delete']['credentials']['steps'] = ['missing'];
+    expect(() => manifest(missingSteps), throwsA(isA<HeroFailure>()));
+
+    final noCredentials = deleteCredentialProgram();
+    (noCredentials['delete'] as Map).remove('credentials');
+    expect(() => manifest(noCredentials), throwsA(isA<HeroFailure>()));
+  });
+
+  test(
+    'response templates support value, response paths and thumbnails',
+    () async {
+      final p = responseTemplateProgram();
+      p['upload']['response']['urlTemplate'] =
+          r'${normalizeBaseUrl(config.cdnBase)}/${value}';
+      p['upload']['response']['thumbnail'] = 'data.thumb';
+      p['upload']['response']['thumbnailTemplate'] =
+          r'${normalizeBaseUrl(config.cdnBase)}/${response.data.thumb}';
+      final plugin = manifest(p);
+      final runtime = PluginHttpRuntime(
+        dio: transport((o) {
+          if (o.method == 'GET') return reply(o, credentials('ticket'));
+          return reply(o, {
+            'ok': true,
+            'data': {'filename': '2026/photo.png', 'thumb': 'thumb/photo.png'},
+          });
+        }),
+      );
+      final result = await upload(
+        runtime,
+        plugin: plugin,
+        config: {'cdnBase': 'https://cdn.example.test/'},
+      );
+      expect(result[2], 'https://cdn.example.test/2026/photo.png');
+      expect(result[4], 'https://cdn.example.test/thumb/photo.png');
+    },
+  );
+
+  test('response template validation rejects missing paths and v1 usage', () {
+    final noThumbPath = responseTemplateProgram();
+    noThumbPath['upload']['response']['thumbnailTemplate'] = r'${response.url}';
+    expect(() => manifest(noThumbPath), throwsA(isA<HeroFailure>()));
+
+    final legacy = responseTemplateProgram()
+      ..['schemaVersion'] = 1
+      ..['requires'] = [];
+    expect(() => manifest(legacy), throwsA(isA<HeroFailure>()));
+  });
+
+  test('cache ttl accepts 30 days and rejects larger values', () {
+    final p = deleteCredentialProgram();
+    (p['prepare'] as List).first['cache'] = {'ttlSeconds': 2592000};
+    expect(manifest(p).prepare.single.cache!.ttlSeconds, 2592000);
+
+    final tooLong = deleteCredentialProgram();
+    (tooLong['prepare'] as List).first['cache'] = {'ttlSeconds': 2592001};
+    expect(() => manifest(tooLong), throwsA(isA<HeroFailure>()));
+  });
+
+  test(
+    'plugin credential caches stay isolated across manifests and configurations',
+    () async {
+      var gets = 0;
+      final runtime = PluginHttpRuntime(
+        dio: transport((o) {
+          if (o.method == 'GET') {
+            gets++;
+            return reply(o, credentials('ticket-$gets'));
+          }
+          return reply(o, uploaded());
+        }),
+      );
+      final first = manifest();
+      final secondJson = first.toJson()..['id'] = 'io.example.second';
+      final second = PicoraPluginManifest.fromJson(secondJson);
+      await upload(runtime, plugin: first, group: 'shared-id');
+      await upload(runtime, plugin: second, group: 'shared-id');
+      expect(gets, 2);
+      await upload(runtime, plugin: first, group: 'shared-id');
+      expect(gets, 2);
+    },
+  );
+
+  test('non-secret exports cannot fill sensitive request headers', () {
+    final p = deleteCredentialProgram();
+    p['prepare'][0]['response']['exports']['token']['secret'] = false;
+    expect(() => manifest(p), throwsA(isA<HeroFailure>()));
+
+    final wrapped = deleteCredentialProgram();
+    wrapped['prepare'][0]['response']['exports']['token']['secret'] = false;
+    wrapped['delete']['headers'] = {
+      'X-API-Token': r'${base64(steps.login.token)}',
+    };
+    expect(() => manifest(wrapped), throwsA(isA<HeroFailure>()));
+
+    final custom = deleteCredentialProgram();
+    custom['prepare'][0]['response']['exports']['token']['secret'] = false;
+    custom['delete']['headers'] = {'X-Cdn-Name': r'${steps.login.token}'};
+    expect(manifest(custom).delete!.headers['X-Cdn-Name'], isNotNull);
   });
 }

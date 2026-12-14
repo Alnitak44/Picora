@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flustars_flutter3/flustars_flutter3.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picora/app/controller.dart';
 import 'package:picora/app/diagnostics.dart';
@@ -46,12 +48,28 @@ String indexSource(Map<String, dynamic> entry) => jsonEncode({
   'schemaVersion': 1,
   'plugins': [entry],
 });
+Map<String, dynamic> iconEntryJson(PicoraPluginPackage package) {
+  final icon = File(
+    'test/fixtures/telegraph-image/assets/icon.svg',
+  ).readAsBytesSync();
+  final digest = sha256.convert(icon).toString();
+  return {
+    ...entryJson(package),
+    'iconUrl':
+        'https://raw.githubusercontent.com/Alnitak44/picora-plugins/main/icons/$digest.svg',
+    'iconSha256': digest,
+    'iconSize': icon.length,
+  };
+}
 
 class FixedCatalogService extends PluginCatalogService {
   final PluginCatalog catalog;
-  FixedCatalogService(this.catalog);
+  final Uint8List? icon;
+  FixedCatalogService(this.catalog, {this.icon});
   @override
   Future<PluginCatalog> load({bool forceRefresh = false}) async => catalog;
+  @override
+  Future<Uint8List?> fetchIcon(PluginCatalogEntry entry) async => icon;
 }
 
 class PendingCatalogService extends PluginCatalogService {
@@ -144,6 +162,28 @@ void main() {
     ]) {
       expect(
         () => PluginCatalogEntry.fromJson({...json, 'tags': invalid}),
+        throwsA(isA<HeroFailure>()),
+      );
+    }
+  });
+
+  test('catalog validates optional icon metadata', () {
+    final package = telegraphPackage();
+    final json = iconEntryJson(package);
+    final entry = PluginCatalogEntry.fromJson(json);
+    expect(entry.iconUrl, Uri.parse(json['iconUrl'] as String));
+    expect(entry.iconDigest, json['iconSha256']);
+    expect(entry.iconSize, json['iconSize']);
+
+    for (final changes in [
+      {'iconUrl': 'http://github.com/icon.svg'},
+      {'iconUrl': 'https://github.com/icon.txt'},
+      {'iconSha256': 'invalid'},
+      {'iconSize': PluginCatalogEntry.maxIconBytes + 1},
+      {'iconSize': 0},
+    ]) {
+      expect(
+        () => PluginCatalogEntry.fromJson({...json, ...changes}),
         throwsA(isA<HeroFailure>()),
       );
     }
@@ -442,6 +482,46 @@ void main() {
     },
   );
 
+  test(
+    'catalog icon is downloaded, verified and cached without the ZIP',
+    () async {
+      final package = telegraphPackage();
+      final entry = PluginCatalogEntry.fromJson(iconEntryJson(package));
+      final bytes = File(
+        'test/fixtures/telegraph-image/assets/icon.svg',
+      ).readAsBytesSync();
+      var calls = 0;
+      final dio = Dio();
+      dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            calls++;
+            handler.resolve(
+              Response<List<int>>(
+                requestOptions: options,
+                statusCode: 200,
+                data: bytes,
+              ),
+            );
+          },
+        ),
+      );
+      final service = PluginCatalogService(dio: dio, storageRoot: root);
+      expect(await service.fetchIcon(entry), bytes);
+      expect(await service.fetchIcon(entry), bytes);
+      expect(calls, 1);
+      expect(
+        await File(
+          '${root.path}/picora-plugin-icons/${entry.iconDigest}',
+        ).exists(),
+        isTrue,
+      );
+
+      final offline = PluginCatalogService(dio: Dio(), storageRoot: root);
+      expect(await offline.fetchIcon(entry), bytes);
+    },
+  );
+
   test('network failure without a cache is reported', () async {
     final dio = Dio();
     dio.interceptors.add(
@@ -701,6 +781,75 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('没有找到插件'), findsOneWidget);
     expect(find.text('Telegraph-Image'), findsNothing);
+  });
+
+  testWidgets('plugin repository renders catalog icons before install', (
+    tester,
+  ) async {
+    final package = telegraphPackage();
+    final icon = File(
+      'test/fixtures/telegraph-image/assets/icon.svg',
+    ).readAsBytesSync();
+    final catalog = PluginCatalog([
+      PluginCatalogEntry.fromJson(iconEntryJson(package)),
+    ], DateTime.utc(2026, 12, 14));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: heroTheme(Brightness.dark),
+        home: PluginRepositoryPage(
+          controller: PicoraController()..initializing = false,
+          review: (_) async => false,
+          service: FixedCatalogService(catalog, icon: icon),
+          appVersionLoader: () async => '1.0.0-debug',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(SvgPicture), findsOneWidget);
+    expect(find.text('TG'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('plugin details show the complete description', (tester) async {
+    const description = '支持自建服务、批量上传与云端删除，并展示不会在列表中被截断的完整插件简介。';
+    final catalog = PluginCatalog([
+      PluginCatalogEntry.fromJson({
+        ...entryJson(telegraphPackage()),
+        'description': description,
+      }),
+    ], DateTime.utc(2026, 12, 13));
+    final controller = PicoraController()..initializing = false;
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: heroTheme(Brightness.light),
+        home: PluginRepositoryPage(
+          controller: controller,
+          review: (_) async => false,
+          service: FixedCatalogService(catalog),
+          appVersionLoader: () async => '1.1.0',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final listMaterial = tester.widget<Material>(
+      find.byKey(const ValueKey('plugin-repository-list-material')),
+    );
+    expect(listMaterial.clipBehavior, Clip.antiAlias);
+    expect(listMaterial.borderRadius, BorderRadius.circular(22));
+
+    await tester.tap(find.text('Telegraph-Image'));
+    await tester.pumpAndSettle();
+
+    final detail = tester.widget<Text>(
+      find.byKey(const ValueKey('plugin-detail-description')),
+    );
+    expect(detail.data, description);
+    expect(detail.maxLines, isNull);
+    expect(find.text('使用教程'), findsOneWidget);
+    expect(find.text('源码'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('plugin repository filters by install state and tags', (

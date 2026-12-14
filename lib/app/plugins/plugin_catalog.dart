@@ -132,9 +132,13 @@ bool isPrereleaseVersion(String version) =>
     version.split('+').first.contains('-');
 
 class PluginCatalogEntry {
+  static const maxIconBytes = 128 * 1024;
   final String id, name, description, author, version, digest, mark;
   final String runtime;
   final Uri downloadUrl, repository;
+  final Uri? iconUrl;
+  final String? iconDigest;
+  final int? iconSize;
   final int size;
   final Set<PluginTag>? tags;
   final bool requiresAuth;
@@ -151,6 +155,9 @@ class PluginCatalogEntry {
     this.mark,
     this.downloadUrl,
     this.repository,
+    this.iconUrl,
+    this.iconDigest,
+    this.iconSize,
     this.size,
     this.tags,
     this.requiresAuth,
@@ -218,6 +225,35 @@ class PluginCatalogEntry {
     final requiresAuth = json['requiresAuth'] is bool
         ? json['requiresAuth'] as bool
         : (parsedTags?.any((tag) => tag.isAuth) ?? false);
+    final iconUrl = json['iconUrl'];
+    final iconDigest = json['iconSha256'];
+    final iconSize = json['iconSize'];
+    Uri? parsedIconUrl;
+    if (iconUrl != null || iconDigest != null || iconSize != null) {
+      if (iconUrl is! String ||
+          iconDigest is! String ||
+          iconSize is! int ||
+          iconSize <= 0 ||
+          iconSize > maxIconBytes ||
+          !RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(iconDigest)) {
+        throw const HeroFailure('插件目录的图标信息无效');
+      }
+      final uri = Uri.tryParse(iconUrl);
+      if (uri == null ||
+          iconUrl.length > 2048 ||
+          uri.scheme != 'https' ||
+          uri.host.isEmpty ||
+          uri.userInfo.isNotEmpty ||
+          uri.hasQuery ||
+          uri.hasFragment ||
+          !RegExp(
+            r'\.(png|jpe?g|webp|gif|svg)$',
+            caseSensitive: false,
+          ).hasMatch(uri.path)) {
+        throw const HeroFailure('插件目录的图标地址无效');
+      }
+      parsedIconUrl = uri;
+    }
     return PluginCatalogEntry._(
       id,
       text('runtime', 20),
@@ -234,6 +270,9 @@ class PluginCatalogEntry {
           : 'P',
       url('downloadUrl'),
       url('repository'),
+      parsedIconUrl,
+      iconDigest is String ? iconDigest.toLowerCase() : null,
+      iconSize is int ? iconSize : null,
       size,
       parsedTags,
       requiresAuth,
@@ -318,10 +357,13 @@ class PluginCatalogService {
   static const indexUrl =
       'https://raw.githubusercontent.com/Alnitak44/picora-plugins/main/index.json';
   static const maxIndexBytes = 1024 * 1024;
+  static const maxIconBytes = PluginCatalogEntry.maxIconBytes;
   final Dio dio;
   final Directory? storageRoot;
   final DateTime Function() now;
   PluginCatalog? _cached;
+  final Map<String, Uint8List> _iconCache = {};
+  final Map<String, Future<Uint8List?>> _iconPending = {};
   bool _loadedDisk = false;
   String? _route;
 
@@ -340,6 +382,120 @@ class PluginCatalogService {
   Future<File> _cacheFile() async => File(
     '${(storageRoot ?? await getApplicationSupportDirectory()).path}/picora-plugin-index.json',
   );
+
+  Future<File> _iconCacheFile(PluginCatalogEntry entry) async => File(
+    '${(storageRoot ?? await getApplicationSupportDirectory()).path}/picora-plugin-icons/${entry.iconDigest}',
+  );
+
+  Future<Uint8List?> fetchIcon(PluginCatalogEntry entry) {
+    final source = entry.iconUrl;
+    final digest = entry.iconDigest;
+    final size = entry.iconSize;
+    if (source == null || digest == null || size == null) {
+      return Future.value(null);
+    }
+    final cached = _iconCache[digest];
+    if (cached != null) return Future.value(cached);
+    final pending = _iconPending[digest];
+    if (pending != null) return pending;
+    final future = _fetchIcon(entry, source, digest, size);
+    _iconPending[digest] = future;
+    future.whenComplete(() {
+      if (identical(_iconPending[digest], future)) _iconPending.remove(digest);
+    });
+    return future;
+  }
+
+  Future<Uint8List?> _fetchIcon(
+    PluginCatalogEntry entry,
+    Uri source,
+    String digest,
+    int size,
+  ) async {
+    try {
+      final file = await _iconCacheFile(entry);
+      if (await file.exists() && await file.length() == size) {
+        final bytes = await file.readAsBytes();
+        if (sha256.convert(bytes).toString() == digest) {
+          _iconCache[digest] = bytes;
+          return bytes;
+        }
+        await file.delete();
+      }
+    } catch (error, stack) {
+      HeroDiagnostics.instance.record('读取插件图标缓存', error, stack: stack);
+    }
+    final routes = GitHubMirrors.instance.requestRoutes(
+      source,
+      headers: dio.options.headers,
+    );
+    Object? lastError;
+    StackTrace? lastStack;
+    for (var index = 0; index < routes.length; index++) {
+      final mirror = routes[index];
+      final url = GitHubMirrors.instance
+          .resolve(source, headers: dio.options.headers, mirror: mirror)
+          .toString();
+      try {
+        final cancel = CancelToken();
+        final response = await dio.get<List<int>>(
+          url,
+          options: Options(responseType: ResponseType.bytes),
+          cancelToken: cancel,
+          onReceiveProgress: (received, total) {
+            if (received > size || total > size) {
+              cancel.cancel('插件图标超过大小限制');
+            }
+          },
+        );
+        final bytes = response.data ?? <int>[];
+        if (bytes.length != size ||
+            sha256.convert(bytes).toString() != digest) {
+          throw const HeroFailure('插件图标校验失败');
+        }
+        final data = Uint8List.fromList(bytes);
+        _iconCache[digest] = data;
+        try {
+          final file = await _iconCacheFile(entry);
+          await file.parent.create(recursive: true);
+          final pending = File('${file.path}.pending');
+          await pending.writeAsBytes(data, flush: true);
+          await pending.rename(file.path);
+        } catch (error, stack) {
+          HeroDiagnostics.instance.record('保存插件图标缓存', error, stack: stack);
+        }
+        if (index > 0) {
+          try {
+            await GitHubMirrors.instance.select(mirror.id);
+          } catch (_) {
+            // Mirror preference is best-effort.
+          }
+        }
+        return data;
+      } catch (error, stack) {
+        if (error is DioException && error.type == DioExceptionType.cancel) {
+          lastError = const HeroFailure('插件图标超过大小限制');
+        } else {
+          lastError = error;
+        }
+        lastStack = stack;
+        if (index + 1 < routes.length) {
+          HeroDiagnostics.instance.record(
+            '自动切换插件图标镜像',
+            error,
+            stack: stack,
+            context: {'mirror': mirror.id, 'next': routes[index + 1].id},
+          );
+        }
+      }
+    }
+    HeroDiagnostics.instance.record(
+      '加载插件图标 ${entry.id}',
+      lastError ?? const HeroFailure('插件图标加载失败'),
+      stack: lastStack,
+    );
+    return null;
+  }
 
   Future<PluginCatalog> load({bool forceRefresh = false}) async {
     final sourceUri = Uri.parse(indexUrl);
@@ -360,7 +516,7 @@ class PluginCatalogService {
         final file = await _cacheFile();
         if (await file.exists() && await file.length() <= maxIndexBytes * 2) {
           final value = jsonDecode(await file.readAsString()) as Map;
-          if (value['cacheVersion'] != 4) throw const FormatException();
+          if (value['cacheVersion'] != 5) throw const FormatException();
           final date = DateTime.parse(value['fetchedAt'] as String);
           _route = value['route'] as String?;
           _cached = PluginCatalog(
@@ -424,7 +580,7 @@ class PluginCatalogService {
           final pending = File('${file.path}.pending');
           await pending.writeAsString(
             jsonEncode({
-              'cacheVersion': 4,
+              'cacheVersion': 5,
               'fetchedAt': catalog.fetchedAt.toIso8601String(),
               'route': routeUrl,
               'source': source,

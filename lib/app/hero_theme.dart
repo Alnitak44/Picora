@@ -134,14 +134,17 @@ void heroSnack(BuildContext context, String message, {SnackBarAction? action}) {
 class HeroPanel extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry padding;
+  final Clip clipBehavior;
   const HeroPanel({
     super.key,
     required this.child,
     this.padding = const EdgeInsets.all(22),
+    this.clipBehavior = Clip.none,
   });
   @override
   Widget build(BuildContext context) => Container(
     padding: padding,
+    clipBehavior: clipBehavior,
     decoration: BoxDecoration(
       color: Theme.of(context).colorScheme.surface,
       borderRadius: BorderRadius.circular(24),
