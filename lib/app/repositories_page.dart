@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'package:picora/legacy/picture_host_manage/manage_api/upyun_manage_api.dart';
 import 'controller.dart';
 import 'models.dart';
+import 's3_storage.dart';
 
 import 'hero_theme.dart';
 import 'upload_page.dart';
@@ -47,7 +48,8 @@ class _RepositoryTypePickerState extends State<RepositoryTypePicker> {
     final specs = widget.controller.availableHostSpecs.where((spec) {
       if (query.isEmpty) return true;
       final aliases = switch (spec.id) {
-        'aws' => 'AWS S3 Amazon Backblaze Backlaze B2 Cloudflare R2 MinIO',
+        'aws' =>
+          'AWS S3 Amazon Backblaze Backlaze B2 Cloudflare R2 Supabase MinIO',
         'aliyun' => 'Alibaba OSS',
         'tencent' => 'Tencent COS',
         'qiniu' => 'Kodo',
@@ -580,8 +582,12 @@ class _RepositoryEditorState extends State<RepositoryEditor> {
         int.tryParse(value) == null) {
       return '请输入整数';
     }
-    if (field.key == 'endpoint' && value.contains('://')) {
-      return 'Endpoint 不包含协议，请使用下方 HTTPS 开关';
+    if (field.key == 'endpoint') {
+      try {
+        S3Endpoint.parse(value, useSsl: _toggles['isEnableSSL'] ?? true);
+      } on S3StorageFailure catch (error) {
+        return error.message;
+      }
     }
     return null;
   }

@@ -1,142 +1,101 @@
 import 'dart:convert';
-import 'dart:io';
-import 'package:flutter/foundation.dart';
-import 'package:minio/minio.dart';
+
 import 'package:path/path.dart' as my_path;
 
+import 'package:picora/app/s3_storage.dart';
 import 'package:picora/legacy/utils/common_functions.dart';
 
 class AwsImageUploadUtils {
+  static final _client = S3StorageClient();
+
   //上传接口
-  static uploadApi({required String path, required String name, required Map configMap}) async {
+  static Future<List<String>> uploadApi({
+    required String path,
+    required String name,
+    required Map configMap,
+  }) async {
+    final config = Map<String, dynamic>.from(configMap);
+    final objectPath = S3StorageClient.objectPath(config, name);
+    final target = S3StorageClient.target(
+      config: config,
+      objectPath: objectPath,
+    );
+    final extension = my_path.extension(path);
+    final contentType = getContentType(
+      extension.startsWith('.') ? extension.substring(1) : extension,
+    );
+    late final S3UploadResult uploaded;
     try {
-      String accessKeyId = configMap['accessKeyId'] ?? '';
-      String secretAccessKey = configMap['secretAccessKey'] ?? '';
-      String bucket = configMap['bucket'] ?? '';
-      String endpoint = configMap['endpoint'] ?? '';
-      int? port;
-      if (endpoint.contains(':')) {
-        List<String> endpointList = endpoint.split(':');
-        endpoint = endpointList[0];
-        port = int.parse(endpointList[1]);
-      }
-      String region = configMap['region'] ?? 'None';
-      String uploadPath = configMap['uploadPath'] ?? 'None';
-      String customUrl = configMap['customUrl'] ?? 'None';
-      bool isS3PathStyle = configMap['isS3PathStyle'] ?? false;
-      bool isEnableSSL = configMap['isEnableSSL'] ?? true;
-
-      if (customUrl != "None" && !customUrl.startsWith(RegExp(r'http(s)?://'))) {
-        customUrl = 'http://$customUrl';
-      }
-
-      if (uploadPath != 'None') {
-        uploadPath = '${uploadPath.replaceAll(RegExp(r'^/*|/*$'), '')}/';
-      }
-      //云存储的路径
-      String urlpath = uploadPath != 'None' ? '$uploadPath$name' : name;
-
-      Minio minio = Minio(
-          endPoint: endpoint,
-          port: port,
-          accessKey: accessKeyId,
-          secretKey: secretAccessKey,
-          useSSL: isEnableSSL,
-          region: region == 'None' ? null : region);
-      Stream<Uint8List> stream = File(path).openRead().cast();
-      String contentType = getContentType(my_path.extension(path).substring(1));
-      await minio.putObject(
-        bucket,
-        urlpath,
-        stream,
-        metadata: {"Content-Type": contentType},
+      uploaded = await _client.putFile(
+        config: config,
+        path: path,
+        objectPath: objectPath,
+        contentType: contentType,
       );
-      String returnUrl = '';
-      String displayUrl = '';
-
-      if (customUrl != 'None') {
-        if (customUrl.endsWith('/')) {
-          customUrl = customUrl.substring(0, customUrl.length - 1);
-        }
-        returnUrl = '$customUrl/$urlpath';
-        displayUrl = returnUrl;
-      } else {
-        if (endpoint.contains('amazonaws.com')) {
-          returnUrl = isS3PathStyle
-              ? 'https://s3.$region.amazonaws.com/$bucket/$urlpath'
-              : 'https://$bucket.s3.$region.amazonaws.com/$urlpath';
-          displayUrl = returnUrl;
-        } else {
-          String httpPrefix = isEnableSSL ? 'https' : 'http';
-          String fullEndpoint = '$endpoint${port == null ? '' : ':${port.toString()}'}';
-          returnUrl = isS3PathStyle
-              ? '$httpPrefix://$fullEndpoint/$bucket/$urlpath'
-              : '$httpPrefix://$bucket.$fullEndpoint/$urlpath';
-          displayUrl = returnUrl;
-        }
-      }
-      String formatedURL = getFormatedUrl(returnUrl, name);
-      Map pictureKeyMap = Map.from(configMap);
-      String pictureKey = jsonEncode(pictureKeyMap);
-      return ["success", formatedURL, returnUrl, pictureKey, displayUrl];
-    } catch (e) {
+    } on S3StorageFailure {
+      rethrow;
+    } catch (error) {
       flogErr(
-          e,
-          {
-            'path': path,
-            'name': name,
-          },
-          "AwsImageUploadUtils",
-          "uploadApi");
-      return ['failed'];
+        error,
+        {'path': path, 'name': name},
+        'AwsImageUploadUtils',
+        'uploadApi',
+      );
+      throw S3StorageFailure(
+        'S3 上传失败：请求未完成（${error.runtimeType}）',
+        diagnosticDetails: {
+          ...target.diagnosticDetails,
+          'operation': 'upload',
+          'errorType': error.runtimeType.toString(),
+        },
+      );
     }
+    final customUrl = S3StorageClient.normalizeCustomUrl(config['customUrl']);
+    final returnUrl = customUrl == null
+        ? uploaded.url
+        : S3StorageClient.publicUrl(customUrl, objectPath);
+    final formatedURL = getFormatedUrl(returnUrl, name);
+    final pictureKey = jsonEncode(Map.from(configMap));
+    return ['success', formatedURL, returnUrl, pictureKey, returnUrl];
   }
 
-  static deleteApi({required Map deleteMap, required Map configMap}) async {
+  static Future<List<String>> deleteApi({
+    required Map deleteMap,
+    required Map configMap,
+  }) async {
     try {
-      Map configMapFromPictureKey = jsonDecode(deleteMap['pictureKey']);
-      String fileName = deleteMap['name'];
-      String accessKeyId = configMapFromPictureKey['accessKeyId'];
-      String secretAccessKey = configMapFromPictureKey['secretAccessKey'];
-      String bucket = configMapFromPictureKey['bucket'];
-      String endpoint = configMapFromPictureKey['endpoint'];
-      int? port;
-      if (endpoint.contains(':')) {
-        List<String> endpointList = endpoint.split(':');
-        endpoint = endpointList[0];
-        port = int.parse(endpointList[1]);
+      final stored = jsonDecode(deleteMap['pictureKey'].toString());
+      if (stored is! Map) {
+        throw const S3StorageFailure('S3 删除失败：上传记录缺少有效的存储配置');
       }
-      String region = configMapFromPictureKey['region'];
-      String uploadPath = configMapFromPictureKey['uploadPath'];
-      bool isEnableSSL = configMapFromPictureKey['isEnableSSL'] ?? true;
-      if (uploadPath != 'None') {
-        if (uploadPath.startsWith('/')) {
-          uploadPath = uploadPath.substring(1);
-        }
-        if (!uploadPath.endsWith('/')) {
-          uploadPath = '$uploadPath/';
-        }
-      }
-      String urlpath = uploadPath != 'None' ? '$uploadPath$fileName' : fileName;
-      Minio minio = Minio(
-          endPoint: endpoint,
-          port: port,
-          accessKey: accessKeyId,
-          secretKey: secretAccessKey,
-          useSSL: isEnableSSL,
-          region: region == 'None' ? null : region);
-      await minio.removeObject(bucket, urlpath);
-      return ['success'];
-    } catch (e) {
-      flogErr(
-          e,
-          {
-            'deleteMap': deleteMap,
-            'configMap': configMap,
+      final config = Map<String, dynamic>.from(stored);
+      final fileName = deleteMap['name']?.toString() ?? '';
+      final objectPath = S3StorageClient.objectPath(config, fileName);
+      final target = S3StorageClient.target(
+        config: config,
+        objectPath: objectPath,
+      );
+      try {
+        await _client.deleteObject(config: config, objectPath: objectPath);
+        return ['success'];
+      } on S3StorageFailure {
+        rethrow;
+      } catch (error) {
+        flogErr(error, {'name': fileName}, 'AwsImageUploadUtils', 'deleteApi');
+        throw S3StorageFailure(
+          'S3 删除失败：请求未完成（${error.runtimeType}）',
+          diagnosticDetails: {
+            ...target.diagnosticDetails,
+            'operation': 'delete',
+            'errorType': error.runtimeType.toString(),
           },
-          "AwsImageUploadUtils",
-          "deleteApi");
-      return ['failed'];
+        );
+      }
+    } on S3StorageFailure {
+      rethrow;
+    } catch (error) {
+      flogErr(error, {}, 'AwsImageUploadUtils', 'deleteApi');
+      throw const S3StorageFailure('S3 删除失败：上传记录缺少有效的存储配置');
     }
   }
 }

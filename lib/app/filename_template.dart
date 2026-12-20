@@ -32,11 +32,11 @@ const filenameVariables = [
 ];
 
 String? validateFilenameTemplate(String template) {
-  if (template.trim().isEmpty) return '请输入命名格式';
-  if (template.length > 240) return '命名格式过长';
-  if (RegExp(r'[\\/:*?"<>|\x00-\x1f]').hasMatch(template)) {
-    return '文件名不能包含路径分隔符或特殊字符';
-  }
+  final value = template.trim();
+  if (value.isEmpty) return '请输入命名格式';
+  if (value.length > 240) return '命名格式过长';
+  final pathError = _validateRelativePath(value);
+  if (pathError != null) return pathError;
   final known = {
     ...filenameVariables.map((e) => e.token),
     '{year}',
@@ -57,6 +57,37 @@ String? validateFilenameTemplate(String template) {
   }
   return null;
 }
+
+String? validateRenderedFilename(String name) {
+  if (name.isEmpty) return '生成的路径为空';
+  final pathError = _validateRelativePath(name);
+  if (pathError != null) return pathError;
+  if (utf8.encode(name).length > 240) {
+    return '生成的路径超过 240 字节，请缩短命名格式';
+  }
+  return null;
+}
+
+String? _validateRelativePath(String path) {
+  if (path.startsWith('/') || path.endsWith('/')) {
+    return '路径不能以 / 开头或结尾';
+  }
+  if (path.contains('//')) return '路径不能包含连续斜杠';
+  final segments = path.split('/');
+  if (segments.length > 16) return '目录层级不能超过 16 层';
+  if (segments.any((segment) => segment == '.' || segment == '..')) {
+    return '路径不能包含 . 或 .. 目录';
+  }
+  if (RegExp(r'[\\:*?"<>|\x00-\x1f]').hasMatch(path)) {
+    return '文件名不能包含特殊字符';
+  }
+  return null;
+}
+
+/// 不支持对象路径的图床收到扁平名称，避免把目录分隔符当作文件名发送。
+String flattenFilenamePath(String name) => name.replaceAll('/', '_');
+
+String filenameBasename(String name) => p.posix.basename(name);
 
 Future<String> renderFilenameTemplate(
   File file,
@@ -111,8 +142,7 @@ Future<String> renderFilenameTemplate(
         return randomString(int.parse(token.substring(5, token.length - 1)));
       }) +
       p.extension(file.path);
-  if (utf8.encode(name).length > 240 || name == '.' || name == '..') {
-    throw const HeroFailure('生成的文件名超过 240 字节，请缩短命名格式');
-  }
+  final pathError = validateRenderedFilename(name);
+  if (pathError != null) throw HeroFailure(pathError);
   return name;
 }

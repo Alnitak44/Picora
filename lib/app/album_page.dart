@@ -29,6 +29,7 @@ class _AlbumPageState extends State<AlbumPage> {
   static const _minColumns = 2.0, _maxColumns = 6.0;
   static const _columnScaleStep = 1.25;
   static const _magnetRadius = .18;
+  static const _vanishDuration = Duration(milliseconds: 420);
   String _view = 'grid', _query = '';
   String? _host;
 
@@ -45,6 +46,7 @@ class _AlbumPageState extends State<AlbumPage> {
 
   bool _pinching = false, _pinchAllowed = false;
   final _selected = <String>{};
+  final _vanishing = <String>{};
   bool _selectionMode = false;
 
   @override
@@ -328,7 +330,7 @@ class _AlbumPageState extends State<AlbumPage> {
             ),
             const SizedBox(height: 12),
             const Text(
-              '云端图片删除后无法恢复。上传记录和本地文件会保留。',
+              '云端图片删除后无法恢复。上传记录会一并删除，不会删除本地文件。',
               style: TextStyle(color: heroMuted, height: 1.7),
             ),
             const SizedBox(height: 24),
@@ -347,20 +349,58 @@ class _AlbumPageState extends State<AlbumPage> {
       ),
     );
     if (confirmed != true) return;
+    if (!mounted) return;
+    final sheetDismissal = Future<void>.delayed(
+      MediaQuery.maybeOf(context)?.disableAnimations ?? false
+          ? Duration.zero
+          : const Duration(milliseconds: 220),
+    );
     try {
       if (mounted) heroSnack(context, '正在删除云端图片…');
       await widget.controller.deleteCloudImage(
         entry,
         explicitAuthorization: true,
+        beforeRemove: () async {
+          await sheetDismissal;
+          await _animateCloudRemoval(entry);
+        },
       );
-      if (mounted) heroSnack(context, '云端图片已删除');
+      if (mounted) {
+        setState(() {
+          _vanishing.remove(entry.id);
+          _selected.remove(entry.id);
+        });
+        heroSnack(context, '云端图片和上传记录已删除');
+      }
     } catch (error, stack) {
       if (mounted) {
+        if (_vanishing.contains(entry.id) || _selected.contains(entry.id)) {
+          setState(() {
+            _vanishing.remove(entry.id);
+            _selected.remove(entry.id);
+          });
+        }
         heroSnack(
           context,
           widget.controller.describeError('删除云端图片', error, stack),
         );
       }
+    }
+  }
+
+  Future<void> _animateCloudRemoval(AlbumEntry entry) async {
+    if (!mounted) return;
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    setState(() {
+      _selected.remove(entry.id);
+      _vanishing.add(entry.id);
+    });
+    if (!reduceMotion) {
+      // 留出一帧余量，确保收缩与淡出动画完整结束后再移除真实记录。
+      await Future<void>.delayed(
+        _vanishDuration + const Duration(milliseconds: 32),
+      );
     }
   }
 
@@ -395,11 +435,14 @@ class _AlbumPageState extends State<AlbumPage> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '${hostSpec(entry.host).name}${entry.uploadedAt == null ? '' : ' · ${entry.uploadedAt!.toLocal().toString().substring(0, 16)}'}',
+                  '${widget.controller.albumSourceName(entry)}${entry.uploadedAt == null ? '' : ' · ${entry.uploadedAt!.toLocal().toString().substring(0, 16)}'}',
                   style: const TextStyle(color: heroMuted, fontSize: 12),
                 ),
                 const SizedBox(height: 18),
-                LatestUploadCard(entry),
+                LatestUploadCard(
+                  entry,
+                  sourceName: widget.controller.albumSourceName(entry),
+                ),
                 const SizedBox(height: 18),
                 Row(
                   children: [
@@ -596,7 +639,9 @@ class _AlbumPageState extends State<AlbumPage> {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            hostSpec(entry.host).name,
+                            widget.controller.albumSourceName(entry),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 10,
                               color: heroMuted,
@@ -678,7 +723,7 @@ class _AlbumPageState extends State<AlbumPage> {
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    hostSpec(entry.host).name,
+                                    widget.controller.albumSourceName(entry),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
@@ -710,6 +755,77 @@ class _AlbumPageState extends State<AlbumPage> {
                     ),
                   ],
                 ),
+        ),
+      ),
+    );
+  }
+
+  Widget _entry(
+    AlbumEntry entry, {
+    bool list = false,
+    bool masonry = false,
+    bool compact = false,
+  }) {
+    final card = _item(entry, list: list, masonry: masonry, compact: compact);
+    final vanishing = _vanishing.contains(entry.id);
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final duration = reduceMotion ? Duration.zero : _vanishDuration;
+    final animated = IgnorePointer(
+      ignoring: vanishing,
+      child: AnimatedSlide(
+        offset: vanishing ? const Offset(0, -.045) : Offset.zero,
+        duration: duration,
+        curve: Curves.easeInCubic,
+        child: AnimatedRotation(
+          turns: vanishing ? .024 : 0,
+          duration: duration,
+          curve: Curves.easeInCubic,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              AnimatedScale(
+                key: ValueKey('album-vanish-scale-${entry.id}'),
+                scale: vanishing ? .54 : 1,
+                duration: duration,
+                curve: Curves.easeInBack,
+                child: AnimatedOpacity(
+                  opacity: vanishing ? 0 : 1,
+                  duration: duration,
+                  curve: const Interval(.46, 1, curve: Curves.easeInCubic),
+                  child: card,
+                ),
+              ),
+              if (vanishing && !reduceMotion)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: _VanishBurst(
+                      key: ValueKey('album-vanish-burst-${entry.id}'),
+                      primary: Theme.of(context).colorScheme.primary,
+                      highlight: Color.lerp(
+                        Theme.of(context).colorScheme.primary,
+                        Colors.white,
+                        .52,
+                      )!,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!list && !masonry) return animated;
+    return ClipRect(
+      child: AnimatedAlign(
+        key: ValueKey('album-vanish-collapse-${entry.id}'),
+        alignment: Alignment.topCenter,
+        heightFactor: vanishing ? 0 : 1,
+        duration: duration,
+        curve: const Interval(.42, 1, curve: Curves.easeInOutCubic),
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: animated,
         ),
       ),
     );
@@ -750,6 +866,9 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   Widget build(BuildContext context) {
     final images = _visible;
+    final selectable = images
+        .where((entry) => !_vanishing.contains(entry.id))
+        .toList();
     final width = MediaQuery.of(context).size.width;
     final pagePadding = width >= 560 ? 24.0 : 16.0;
     return PopScope<void>(
@@ -878,14 +997,15 @@ class _AlbumPageState extends State<AlbumPage> {
                                 children: [
                                   Checkbox(
                                     value:
-                                        images.isNotEmpty &&
-                                        _selected.length == images.length,
+                                        selectable.isNotEmpty &&
+                                        _selected.length == selectable.length,
                                     onChanged: (_) => setState(() {
-                                      if (_selected.length == images.length) {
+                                      if (_selected.length ==
+                                          selectable.length) {
                                         _selected.clear();
                                       } else {
                                         _selected.addAll(
-                                          images.map((e) => e.id),
+                                          selectable.map((e) => e.id),
                                         );
                                       }
                                     }),
@@ -1008,27 +1128,13 @@ class _AlbumPageState extends State<AlbumPage> {
                           : _view == 'list'
                           ? Column(
                               children: images
-                                  .map(
-                                    (e) => Padding(
-                                      padding: const EdgeInsets.only(
-                                        bottom: 12,
-                                      ),
-                                      child: _item(e, list: true),
-                                    ),
-                                  )
+                                  .map((e) => _entry(e, list: true))
                                   .toList(),
                             )
                           : _view == 'masonry'
                           ? Column(
                               children: images
-                                  .map(
-                                    (e) => Padding(
-                                      padding: const EdgeInsets.only(
-                                        bottom: 12,
-                                      ),
-                                      child: _item(e, masonry: true),
-                                    ),
-                                  )
+                                  .map((e) => _entry(e, masonry: true))
                                   .toList(),
                             )
                           : LayoutBuilder(
@@ -1051,7 +1157,7 @@ class _AlbumPageState extends State<AlbumPage> {
                                     animate: !_pinching,
                                     items: images,
                                     itemBuilder: (e, compact) =>
-                                        _item(e, compact: compact),
+                                        _entry(e, compact: compact),
                                   ),
                                 );
                               },
@@ -1086,6 +1192,83 @@ class _HorizontalEdgeClipper extends CustomClipper<Rect> {
 
   @override
   bool shouldReclip(covariant CustomClipper<Rect> oldClipper) => false;
+}
+
+class _VanishBurst extends StatelessWidget {
+  final Color primary;
+  final Color highlight;
+
+  const _VanishBurst({
+    super.key,
+    required this.primary,
+    required this.highlight,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: _AlbumPageState._vanishDuration,
+      curve: Curves.easeOutCubic,
+      builder: (context, progress, _) => CustomPaint(
+        painter: _VanishBurstPainter(
+          progress: progress,
+          primary: primary,
+          highlight: highlight,
+        ),
+      ),
+    );
+  }
+}
+
+class _VanishBurstPainter extends CustomPainter {
+  final double progress;
+  final Color primary;
+  final Color highlight;
+
+  const _VanishBurstPainter({
+    required this.progress,
+    required this.primary,
+    required this.highlight,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final t = progress.clamp(0.0, 1.0);
+    final fade = 1 - t;
+    if (fade <= 0) return;
+
+    final center = size.center(Offset.zero);
+    final extent = math.min(size.width, size.height);
+    final eased = Curves.easeOutCubic.transform(t);
+    final ringPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = .6 + 1.8 * fade
+      ..color = primary.withValues(alpha: .38 * fade);
+    canvas.drawCircle(center, extent * (.13 + .35 * eased), ringPaint);
+
+    for (var i = 0; i < 8; i++) {
+      final angle = math.pi * 2 * i / 8 + math.pi / 8;
+      final alternate = i.isEven;
+      final distance = extent * (.075 + (alternate ? .43 : .34) * eased);
+      final radius = (alternate ? 3.2 : 2.3) * fade + .4;
+      final particlePaint = Paint()
+        ..color = (alternate ? primary : highlight).withValues(
+          alpha: math.min(1.0, fade * (alternate ? 1.7 : 1.45)),
+        );
+      canvas.drawCircle(
+        center + Offset(math.cos(angle), math.sin(angle)) * distance,
+        radius,
+        particlePaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _VanishBurstPainter oldDelegate) =>
+      oldDelegate.progress != progress ||
+      oldDelegate.primary != primary ||
+      oldDelegate.highlight != highlight;
 }
 
 /// 网格视图：列数变化时让每张卡片补间到新位置/新尺寸，避免直接跳变。

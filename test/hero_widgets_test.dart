@@ -15,9 +15,11 @@ import 'package:picora/app/models.dart';
 import 'package:picora/app/plugin_page.dart';
 import 'package:picora/app/repositories_page.dart';
 import 'package:picora/app/upload_page.dart';
+import 'package:picora/legacy/utils/global.dart';
 import 'package:picora/legacy/router/application.dart';
 import 'package:picora/app/plugins/uploader_registry.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'cloud_delete_fixture.dart';
 
 Future<void> screenshot(WidgetTester tester, String name) async {
@@ -809,19 +811,34 @@ void main() {
   );
 
   testWidgets(
-    'details offer cloud delete only for supporting hosts and retain the record',
+    'cloud delete removes the upload record after its disappear animation',
     (tester) async {
+      sqfliteFfiInit();
+      final database = await databaseFactoryFfiNoIsolate.openDatabase(
+        inMemoryDatabasePath,
+      );
+      await database.execute('CREATE TABLE aliyun (id INTEGER PRIMARY KEY)');
+      for (var i = 0; i < 6; i++) {
+        await database.insert('aliyun', {'id': i});
+      }
+      Global.imageDB = database;
+      addTearDown(() async {
+        Global.imageDB = null;
+        if (database.isOpen) await database.close();
+      });
+
       final registry = TestDeleteRegistry();
       final controller = exampleController(uploaderRegistry: registry);
+      final removed = controller.images.first;
       await initialize(tester, controller, size: const Size(320, 780));
       await tester.tap(find.byKey(const ValueKey('nav-1')));
       await tester.pumpAndSettle();
-      Future<void> details() async {
-        await tester.tap(find.text('blue_hour.png').first);
+      Future<void> details(String name) async {
+        await tester.tap(find.text(name).first);
         await tester.pumpAndSettle();
       }
 
-      await details();
+      await details('blue_hour.png');
       final button = find.byKey(const ValueKey('delete-cloud-image'));
       expect(button, findsOneWidget);
       await Scrollable.ensureVisible(tester.element(button));
@@ -831,20 +848,65 @@ void main() {
       await tester.pumpAndSettle();
       expect(registry.calls, isEmpty);
       expect(find.text('删除这张云端图片？'), findsOneWidget);
+      expect(find.textContaining('上传记录会一并删除'), findsOneWidget);
       await tester.tap(find.text('确认删除云端图片'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 300));
       expect(registry.calls, hasLength(1));
       expect(controller.images, hasLength(6));
-      await details();
       expect(
-        find.descendant(of: button, matching: find.text('云端图片已删除')),
+        find.byKey(ValueKey('album-vanish-burst-${removed.id}')),
         findsOneWidget,
       );
-      expect(tester.widget<OutlinedButton>(button).onPressed, isNull);
-      await tester.binding.handlePopRoute();
+      expect(
+        find.byKey(ValueKey('album-vanish-scale-${removed.id}')),
+        findsOneWidget,
+      );
+      expect(
+        await database.query(
+          'aliyun',
+          where: 'id = ?',
+          whereArgs: [removed.row['id']],
+        ),
+        isEmpty,
+      );
+      await screenshot(tester, 'album-cloud-vanish');
+      await tester.tap(find.byTooltip('多选图片'));
+      await tester.pump();
+      final selectionCheckbox = tester.widget<Checkbox>(
+        find.byType(Checkbox).first,
+      );
+      selectionCheckbox.onChanged!(true);
+      await tester.pump();
+      expect(find.text('已选 5'), findsOneWidget);
+      await tester.tap(find.byTooltip('结束多选'));
+      await tester.pump();
       await tester.pumpAndSettle();
+      expect(registry.calls, hasLength(1));
+      expect(controller.images, hasLength(5));
+      expect(find.text('blue_hour.png'), findsNothing);
+      expect(File(removed.path).existsSync(), true);
+      await tester.tap(find.byTooltip('列表'));
+      await tester.pumpAndSettle();
+      await details('weekend_walk.png');
+      await Scrollable.ensureVisible(tester.element(button));
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认删除云端图片'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        find.byKey(const ValueKey('album-vanish-collapse-aliyun:1')),
+        findsOneWidget,
+      );
+      await tester.pumpAndSettle();
+      expect(controller.images, hasLength(4));
+      expect(find.text('weekend_walk.png'), findsNothing);
       registry.supported = false;
-      await details();
+      await details('quiet_moment.png');
       expect(button, findsNothing);
       expect(find.text('删除上传记录'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -882,6 +944,61 @@ void main() {
     expect(find.text('blue_hour.png'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
+    debugDisableShadows = true;
+    controller.dispose();
+  });
+  testWidgets('album labels images with repository config names', (
+    tester,
+  ) async {
+    final controller = exampleController();
+    const r2 = RepositoryConfig(
+      host: 'aws',
+      slot: 'A',
+      name: 'CF R2',
+      values: {},
+    );
+    final r2Entry = AlbumEntry(
+      {
+        'id': 0,
+        'name': 'cloudflare_r2.png',
+        'path': 'artifacts/fixtures/art-1.png',
+        'url': 'https://images.example.com/r2.png',
+      },
+      'aws',
+      uploadedAt: DateTime(2026, 10, 6, 10),
+      repositoryId: r2.id,
+    );
+    controller.repositories.add(r2);
+    controller.images.insert(0, r2Entry);
+    controller.latest = r2Entry;
+    SpUtil.putInt('hero_album_columns', 2);
+
+    await initialize(tester, controller);
+    await tester.tap(find.byKey(const ValueKey('nav-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('CF R2'), findsOneWidget);
+    expect(find.text('阿里云 OSS · 主图床'), findsNWidgets(6));
+    expect(find.text('S3 兼容存储'), findsNothing);
+
+    await tester.tap(find.byTooltip('列表'));
+    await tester.pumpAndSettle();
+    expect(find.text('CF R2'), findsOneWidget);
+    await tester.tap(find.text('cloudflare_r2.png'));
+    await tester.pumpAndSettle();
+    final sheet = find.byType(BottomSheet);
+    expect(
+      find.descendant(of: sheet, matching: find.textContaining('CF R2')),
+      findsNWidgets(2),
+    );
+    expect(find.text('已上传至 CF R2'), findsOneWidget);
+    expect(
+      find.descendant(of: sheet, matching: find.textContaining('S3 兼容存储')),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    SpUtil.putInt('hero_album_columns', 2);
     debugDisableShadows = true;
     controller.dispose();
   });

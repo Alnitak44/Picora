@@ -13,6 +13,7 @@ const pluginV2Capabilities = {
   'auth-modes',
   'response-url-template',
   'delete-credentials',
+  'nested-path',
 };
 void pluginKeys(Map value, Set<String> allowed, String where) {
   for (final key in value.keys) {

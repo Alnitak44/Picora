@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_avif/flutter_avif.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:path/path.dart' as p;
 import 'package:picora/legacy/utils/common_functions.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -26,7 +27,7 @@ Future<File> compressAndGetFile(String path, String fileName, String format,
 
     if (result != null) {
       var dir = await getTemporaryDirectory();
-      String fileNameWithoutExtension = fileName.split('.').first;
+      String fileNameWithoutExtension = p.posix.basenameWithoutExtension(fileName);
       String targetPath = "${dir.absolute.path}/$fileNameWithoutExtension.$format";
       return File(targetPath)..writeAsBytesSync(result);
     }

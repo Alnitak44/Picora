@@ -15,6 +15,7 @@ import 'package:picora/legacy/utils/global.dart';
 import 'package:picora/legacy/picture_host_configure/configure_store/configure_store_file.dart';
 import 'package:picora/legacy/picture_host_configure/configure_store/configure_template.dart';
 import 'package:picora/app/markdown_migration.dart';
+import 'package:picora/app/plugins/uploader_registry.dart';
 import 'package:picora/legacy/album/album_sql.dart';
 import 'cloud_delete_fixture.dart';
 
@@ -241,6 +242,45 @@ void main() {
     },
   );
   test(
+    'nested custom names reach object stores and flatten for flat hosts',
+    () async {
+      final file = await File(
+        '${dir.path}/nested-source.png',
+      ).writeAsString('image');
+      Global.setIsCustomeRename(true);
+      Global.setCustomeRenameFormat('{year}/{filename}');
+      addTearDown(() => Global.setIsCustomeRename(false));
+      String? uploadedName;
+      String? activityDuringUpload;
+      late PicoraController controller;
+      controller = PicoraController(
+        uploadOverride: (host, path, name, values) async {
+          uploadedName = name;
+          activityDuringUpload = controller.activity;
+          return [
+            'success',
+            'https://cdn.example.com/$name',
+            'https://cdn.example.com/$name',
+            '{}',
+            'https://cdn.example.com/$name',
+          ];
+        },
+      )..target = configA;
+      final entry = (await controller.uploadFiles([file.path])).single;
+      expect(uploadedName, matches(RegExp(r'^\d{4}/nested-source\.png$')));
+      expect(activityDuringUpload, '正在上传 1/1 · $uploadedName');
+      expect(entry.name, uploadedName);
+      controller.dispose();
+
+      final registry = UploaderRegistry();
+      expect(
+        registry.resolveName('aliyun', '2026/photo.png'),
+        '2026/photo.png',
+      );
+      expect(registry.resolveName('sm.ms', '2026/photo.png'), '2026_photo.png');
+    },
+  );
+  test(
     'GitHub copy URL is a usable image URL rather than a repository HTML page',
     () {
       final entry = AlbumEntry({
@@ -347,7 +387,7 @@ void main() {
     },
   );
   test(
-    'cloud-only deletion preserves history and file, persists state and prevents repeat requests',
+    'cloud deletion removes history, keeps the local file and prevents repeat requests',
     () async {
       final file = await File(
         '${dir.path}/cloud-only.png',
@@ -365,17 +405,23 @@ void main() {
       )..target = configA;
       controller.repositories = [configA];
       final entries = await controller.uploadFiles([file.path]);
-      Global.isDeleteCloud = true;
-      Global.isDeleteLocal = true;
+      var removalAnimated = false;
       await controller.deleteCloudImage(
         entries.single,
         explicitAuthorization: true,
+        beforeRemove: () async {
+          expect(await Global.imageDB!.query('aliyun'), isEmpty);
+          expect(controller.images, hasLength(1));
+          removalAnimated = true;
+        },
       );
+      expect(removalAnimated, true);
       expect(registry.calls, hasLength(1));
       expect(registry.calls.single['configurationId'], configA.id);
       expect(await file.exists(), true);
-      expect(await Global.imageDB!.query('aliyun'), hasLength(1));
-      expect(controller.images.single.cloudDeleted, true);
+      expect(await Global.imageDB!.query('aliyun'), isEmpty);
+      expect(controller.images, isEmpty);
+      expect(controller.latest, isNull);
       for (final host in hostToTableNameMap.entries) {
         final db = host.value.startsWith('PBhostExtend')
             ? Global.imageDBExtend!
@@ -385,16 +431,15 @@ void main() {
         );
       }
       await controller.loadImages();
-      expect(controller.images.single.cloudDeleted, true);
-      await controller.deleteCloudImage(
-        entries.single,
-        explicitAuthorization: true,
+      expect(controller.images, isEmpty);
+      await expectLater(
+        controller.deleteCloudImage(
+          entries.single,
+          explicitAuthorization: true,
+        ),
+        throwsA(isA<HeroFailure>()),
       );
       expect(registry.calls, hasLength(1));
-      Global.isDeleteLocal = false;
-      await controller.removeImages(controller.images.toList());
-      expect(registry.calls, hasLength(1));
-      expect(controller.images, isEmpty);
       expect(await file.exists(), true);
       controller.dispose();
     },
@@ -434,7 +479,9 @@ void main() {
       expect(registry.calls, hasLength(2));
       response.complete(['success']);
       await operation;
-      expect(controller.images.single.cloudDeleted, true);
+      expect(controller.images, isEmpty);
+      expect(await Global.imageDB!.query('aliyun'), isEmpty);
+      expect(await file.exists(), true);
       controller.dispose();
     },
   );
@@ -461,6 +508,8 @@ void main() {
         'plugin.io.example.host',
         repositoryId: 'plugin.io.example.host:A',
       );
+      await AlbumSQL.createTable(Global.imageDBExtend!, pluginAlbumTable);
+      await Global.imageDBExtend!.insert(pluginAlbumTable, {'id': 1});
       controller.images = [entry];
       controller.repositories = [other];
       await expectLater(
@@ -477,6 +526,8 @@ void main() {
         controller.pluginManager.isCloudDeleteAllowed('io.example.host'),
         false,
       );
+      expect(controller.images, isEmpty);
+      expect(await Global.imageDBExtend!.query(pluginAlbumTable), isEmpty);
       controller.dispose();
     },
   );

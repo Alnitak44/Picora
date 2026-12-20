@@ -510,8 +510,6 @@ class PicoraController extends ChangeNotifier {
       for (var i = 0; i < paths.length; i++) {
         var file = File(paths[i]);
         var name = p.basename(file.path);
-        activity = '正在上传 ${i + 1}/${paths.length} · $name';
-        notifyListeners();
         try {
           if (Global.isCustomRename) {
             name = await renamePictureWithCustomFormat(file);
@@ -529,8 +527,11 @@ class PicoraController extends ChangeNotifier {
               minWidth: Global.minWidth,
               quality: Global.quality,
             );
-            name = '${p.withoutExtension(name)}${p.extension(file.path)}';
+            name = p.posix.setExtension(name, p.extension(file.path));
           }
+          name = uploaderRegistry.resolveName(config.host, name);
+          activity = '正在上传 ${i + 1}/${paths.length} · $name';
+          notifyListeners();
           final dynamic result = uploadOverride != null
               ? await uploadOverride!(
                   config.host,
@@ -803,6 +804,20 @@ class PicoraController extends ChangeNotifier {
     return repositories.where((r) => r.host == entry.host).firstOrNull;
   }
 
+  String albumSourceName(AlbumEntry entry) {
+    final repositoryId = entry.repositoryId;
+    if (repositoryId != null && repositoryId.isNotEmpty) {
+      final config = repositories
+          .where((r) => r.id == repositoryId && r.host == entry.host)
+          .firstOrNull;
+      return config?.name ?? hostSpec(entry.host).name;
+    }
+    final matches = repositories.where((r) => r.host == entry.host).toList();
+    return matches.length == 1
+        ? matches.single.name
+        : hostSpec(entry.host).name;
+  }
+
   bool isCloudImageDeleted(AlbumEntry entry) =>
       entry.cloudDeleted ||
       (_metadata[entry.id] as Map?)?['cloudDeleted'] == true;
@@ -810,6 +825,7 @@ class PicoraController extends ChangeNotifier {
   Future<void> deleteCloudImage(
     AlbumEntry entry, {
     bool explicitAuthorization = false,
+    Future<void> Function()? beforeRemove,
   }) async {
     if (busy) throw const HeroFailure('上传进行中，请稍后删除图片');
     final current = images.where((image) => image.id == entry.id).firstOrNull;
@@ -840,31 +856,57 @@ class PicoraController extends ChangeNotifier {
       if (result is! List || result.firstOrNull != 'success') {
         throw const HeroFailure('云端删除失败，上传记录已保留');
       }
-      _metadata[current.id] = {
-        ...?_metadata[current.id] as Map?,
-        if (current.uploadedAt != null)
-          'time': current.uploadedAt!.toUtc().toIso8601String(),
-        if (current.repositoryId != null) 'repository': current.repositoryId,
-        'cloudDeleted': true,
-      };
-      final updated = AlbumEntry(
-        current.row,
-        current.host,
-        uploadedAt: current.uploadedAt,
-        repositoryId: current.repositoryId,
-        cloudDeleted: true,
-      );
-      final index = images.indexWhere((image) => image.id == current.id);
-      if (index >= 0) images[index] = updated;
-      if (latest?.id == current.id) latest = updated;
-      notifyListeners();
+      try {
+        await _deleteAlbumRow(current);
+      } catch (error, stack) {
+        describeError('移除云端删除后的上传记录', error, stack);
+        _metadata[current.id] = {
+          ...?_metadata[current.id] as Map?,
+          if (current.uploadedAt != null)
+            'time': current.uploadedAt!.toUtc().toIso8601String(),
+          if (current.repositoryId != null) 'repository': current.repositoryId,
+          'cloudDeleted': true,
+        };
+        final updated = AlbumEntry(
+          current.row,
+          current.host,
+          uploadedAt: current.uploadedAt,
+          repositoryId: current.repositoryId,
+          cloudDeleted: true,
+        );
+        final index = images.indexWhere((image) => image.id == current.id);
+        if (index >= 0) images[index] = updated;
+        if (latest?.id == current.id) latest = updated;
+        notifyListeners();
+        if (_metadataFile != null) {
+          try {
+            await _saveMetadata();
+          } catch (saveError, saveStack) {
+            describeError('保存云端删除后的上传记录状态', saveError, saveStack);
+          }
+        }
+        throw const HeroFailure('云端图片已删除，但上传记录移除失败');
+      }
+      _metadata.remove(current.id);
+      var metadataFailed = false;
       if (_metadataFile != null) {
         try {
           await _saveMetadata();
         } catch (error, stack) {
-          describeError('保存云端删除状态', error, stack);
-          throw const HeroFailure('云端图片已删除，但本地删除状态保存失败');
+          describeError('保存云端删除后的上传记录状态', error, stack);
+          metadataFailed = true;
         }
+      }
+      if (beforeRemove != null) {
+        try {
+          await beforeRemove().timeout(const Duration(seconds: 2));
+        } catch (error, stack) {
+          describeError('播放云端删除动画', error, stack);
+        }
+      }
+      _forgetAlbumRecord(current);
+      if (metadataFailed) {
+        throw const HeroFailure('云端图片和上传记录已删除，但本地状态保存失败');
       }
     } finally {
       _cloudDeletions.remove(current.id);
@@ -877,24 +919,36 @@ class PicoraController extends ChangeNotifier {
       if (_cloudDeletions.contains(entry.id)) {
         throw const HeroFailure('云端删除进行中，请稍后删除上传记录');
       }
-      final table = _albumTable(entry.host);
-      await AlbumSQL.deleteData(
-        table.startsWith('PBhostExtend')
-            ? Global.imageDBExtend!
-            : Global.imageDB!,
-        table,
-        entry.row['id'],
-      );
-      _metadata.remove(entry.id);
-      images.removeWhere((e) => e.id == entry.id);
-      if (latest?.id == entry.id) {
-        latest = images.where((e) => e.uploadedAt != null).firstOrNull;
-      }
-      notifyListeners();
+      await _deleteAlbumRecord(entry);
     }
     if (_metadataFile != null) {
       await _saveMetadata();
     }
+  }
+
+  Future<void> _deleteAlbumRecord(AlbumEntry entry) async {
+    await _deleteAlbumRow(entry);
+    _forgetAlbumRecord(entry);
+  }
+
+  Future<void> _deleteAlbumRow(AlbumEntry entry) async {
+    final table = _albumTable(entry.host);
+    final db = table.startsWith('PBhostExtend')
+        ? Global.imageDBExtend
+        : Global.imageDB;
+    if (db == null) throw const HeroFailure('相册数据库未就绪');
+    final id = entry.row['id'];
+    if (id is! int) throw const HeroFailure('上传记录缺少有效编号');
+    await AlbumSQL.deleteData(db, table, id);
+  }
+
+  void _forgetAlbumRecord(AlbumEntry entry) {
+    _metadata.remove(entry.id);
+    images.removeWhere((image) => image.id == entry.id);
+    if (latest?.id == entry.id) {
+      latest = images.where((image) => image.uploadedAt != null).firstOrNull;
+    }
+    notifyListeners();
   }
 
   Future<void> clearHistory() async {

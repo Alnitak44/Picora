@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:picora/legacy/utils/common_functions.dart';
+import 'album_image_cache.dart';
 import 'models.dart';
 import 'camera_permission.dart';
 import 'controller.dart';
@@ -70,58 +71,145 @@ class RepositoryBadge extends StatelessWidget {
   );
 }
 
-class EntryImage extends StatelessWidget {
+class EntryImage extends StatefulWidget {
   final AlbumEntry entry;
   final BoxFit fit;
   final bool natural;
+  final AlbumImageCache? cache;
   const EntryImage(
     this.entry, {
     super.key,
     this.fit = BoxFit.cover,
     this.natural = false,
+    this.cache,
   });
+
   @override
-  Widget build(BuildContext context) {
+  State<EntryImage> createState() => _EntryImageState();
+}
+
+class _EntryImageState extends State<EntryImage> {
+  File? _diskFile;
+  bool _useNetworkFallback = false;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCached();
+  }
+
+  @override
+  void didUpdateWidget(covariant EntryImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.entry.thumbnail != widget.entry.thumbnail ||
+        oldWidget.entry.path != widget.entry.path ||
+        oldWidget.cache != widget.cache) {
+      _generation++;
+      _diskFile = null;
+      _useNetworkFallback = false;
+      _loadCached();
+    }
+  }
+
+  void _loadCached() {
+    final local = File(widget.entry.path);
+    if (widget.entry.path.isNotEmpty && local.existsSync()) return;
+    final url = widget.entry.thumbnail;
+    if (!url.startsWith('http')) return;
+    final generation = ++_generation;
+    final cache = widget.cache ?? AlbumImageCache.instance;
+    cache
+        .get(url)
+        .then<void>(
+          (file) {
+            if (!mounted || generation != _generation) return;
+            if (file != null && file.existsSync()) {
+              setState(() => _diskFile = file);
+            } else {
+              setState(() => _useNetworkFallback = true);
+            }
+          },
+          onError: (Object _, StackTrace __) {
+            if (!mounted || generation != _generation) return;
+            setState(() => _useNetworkFallback = true);
+          },
+        );
+  }
+
+  void _evictCachedImage() {
+    final url = widget.entry.thumbnail;
+    final cache = widget.cache ?? AlbumImageCache.instance;
+    final generation = ++_generation;
+    cache.remove(url).then((_) {
+      if (!mounted || generation != _generation) return;
+      setState(() {
+        _diskFile = null;
+        _useNetworkFallback = true;
+      });
+    });
+  }
+
+  Widget _placeholder() => SizedBox(
+    height: widget.natural ? 140 : null,
+    child: ColoredBox(
+      color: heroMuted.withValues(alpha: .10),
+      child: const Center(
+        child: Icon(Icons.image_outlined, color: heroMuted, size: 30),
+      ),
+    ),
+  );
+
+  Widget _fadeIn(Widget child, {required bool ready}) {
     final duration = MediaQuery.maybeOf(context)?.disableAnimations ?? false
         ? Duration.zero
         : const Duration(milliseconds: 180);
-    Widget fallback() => SizedBox(
-      height: natural ? 140 : null,
-      child: ColoredBox(
-        color: heroMuted.withValues(alpha: .10),
-        child: const Center(
-          child: Icon(Icons.image_outlined, color: heroMuted, size: 30),
-        ),
-      ),
-    );
-    Widget fadeIn(Widget child, {required bool ready}) => AnimatedSwitcher(
+    return AnimatedSwitcher(
       duration: duration,
       switchInCurve: Curves.easeOutCubic,
       switchOutCurve: Curves.easeInCubic,
       child: ready
           ? KeyedSubtree(key: const ValueKey('loaded'), child: child)
-          : KeyedSubtree(key: const ValueKey('placeholder'), child: fallback()),
+          : KeyedSubtree(
+              key: const ValueKey('placeholder'),
+              child: _placeholder(),
+            ),
     );
-    final local = File(entry.path);
-    if (entry.path.isNotEmpty && local.existsSync()) {
-      return Image.file(
-        local,
-        fit: fit,
-        frameBuilder: (_, child, frame, __) =>
-            fadeIn(child, ready: frame != null),
-        errorBuilder: (_, __, ___) => fallback(),
-      );
+  }
+
+  Widget _fileImage(File file, {required bool cached}) => Image.file(
+    file,
+    fit: widget.fit,
+    frameBuilder: (_, child, frame, __) => _fadeIn(child, ready: frame != null),
+    errorBuilder: (_, __, ___) {
+      if (cached) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _evictCachedImage();
+        });
+      }
+      return _placeholder();
+    },
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final local = File(widget.entry.path);
+    if (widget.entry.path.isNotEmpty && local.existsSync()) {
+      return _fileImage(local, cached: false);
     }
-    if (entry.thumbnail.startsWith('http')) {
+    if (_diskFile != null && _diskFile!.existsSync()) {
+      return _fileImage(_diskFile!, cached: true);
+    }
+    if (_useNetworkFallback && widget.entry.thumbnail.startsWith('http')) {
       return Image.network(
-        entry.thumbnail,
-        fit: fit,
-        errorBuilder: (_, __, ___) => fallback(),
+        widget.entry.thumbnail,
+        fit: widget.fit,
+        errorBuilder: (_, __, ___) => _placeholder(),
         loadingBuilder: (_, child, event) =>
-            fadeIn(child, ready: event == null),
+            _fadeIn(child, ready: event == null),
       );
     }
-    return fallback();
+    return _placeholder();
   }
 }
 
@@ -634,6 +722,7 @@ class UploadPage extends StatelessWidget {
                 )
               : LatestUploadCard(
                   controller.latest!,
+                  sourceName: controller.albumSourceName(controller.latest!),
                   key: ValueKey(controller.latest!.id),
                 ),
         ),
@@ -695,7 +784,8 @@ class _UploadAction extends StatelessWidget {
 
 class LatestUploadCard extends StatelessWidget {
   final AlbumEntry entry;
-  const LatestUploadCard(this.entry, {super.key});
+  final String? sourceName;
+  const LatestUploadCard(this.entry, {super.key, this.sourceName});
   @override
   Widget build(BuildContext context) => HeroPanel(
     padding: const EdgeInsets.all(16),
@@ -730,9 +820,16 @@ class LatestUploadCard extends StatelessWidget {
                         size: 12,
                       ),
                       const SizedBox(width: 5),
-                      Text(
-                        '已上传至 ${hostSpec(entry.host).name}',
-                        style: const TextStyle(color: heroMuted, fontSize: 10),
+                      Expanded(
+                        child: Text(
+                          '已上传至 ${sourceName ?? hostSpec(entry.host).name}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: heroMuted,
+                            fontSize: 10,
+                          ),
+                        ),
                       ),
                     ],
                   ),

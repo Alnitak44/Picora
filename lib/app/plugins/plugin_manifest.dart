@@ -810,6 +810,7 @@ class PicoraPluginManifest {
       throw const HeroFailure('插件要求的能力不受当前客户端支持');
     }
     final capabilities = requires.cast<String>().toSet();
+    final allowObjectPath = capabilities.contains('nested-path');
     final id = json['id']?.toString().trim().toLowerCase() ?? '';
     if (!RegExp(r'^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$').hasMatch(id) ||
         id.length > 80) {
@@ -967,6 +968,7 @@ class PicoraPluginManifest {
           resources,
           operation: 'prepare',
           schemaVersion: schemaVersion,
+          allowObjectPath: allowObjectPath,
         );
         _validateSensitiveHeaders(step.request, previous);
         local[step.id] = step.request.responseRules.exports.keys.toSet();
@@ -1022,6 +1024,7 @@ class PicoraPluginManifest {
           resources,
           operation: 'response',
           schemaVersion: schemaVersion,
+          allowObjectPath: allowObjectPath,
         );
       }
       final responseJson = uploadJson['response'];
@@ -1037,6 +1040,7 @@ class PicoraPluginManifest {
         resources,
         operation: 'upload',
         schemaVersion: schemaVersion,
+        allowObjectPath: allowObjectPath,
       );
       _validateSensitiveHeaders(upload, prepare);
       if (upload.refreshCredentials != null &&
@@ -1087,6 +1091,7 @@ class PicoraPluginManifest {
         resources,
         operation: 'delete',
         schemaVersion: schemaVersion,
+        allowObjectPath: allowObjectPath,
       );
       _validateSensitiveHeaders(delete, prepare);
       if (schemaVersion == 2 && !_hasDeleteReference(delete.toJson())) {
@@ -1107,6 +1112,7 @@ class PicoraPluginManifest {
           resources,
           operation: 'prepare',
           schemaVersion: schemaVersion,
+          allowObjectPath: allowObjectPath,
         );
         modeAvailable[step.id] = step.request.responseRules.exports.keys
             .toSet();
@@ -1129,6 +1135,7 @@ class PicoraPluginManifest {
           resources,
           operation: 'response',
           schemaVersion: schemaVersion,
+          allowObjectPath: allowObjectPath,
         );
       }
       final uploadJson = mode.upload.toJson();
@@ -1145,6 +1152,7 @@ class PicoraPluginManifest {
         resources,
         operation: 'upload',
         schemaVersion: schemaVersion,
+        allowObjectPath: allowObjectPath,
       );
       _validateSensitiveHeaders(mode.upload, [...prepare, ...mode.prepare]);
       if (mode.upload.refreshCredentials != null &&
@@ -1185,6 +1193,7 @@ class PicoraPluginManifest {
           resources,
           operation: 'delete',
           schemaVersion: schemaVersion,
+          allowObjectPath: allowObjectPath,
         );
         _validateSensitiveHeaders(mode.delete!, [...prepare, ...mode.prepare]);
         if (!_hasDeleteReference(mode.delete!.toJson())) {
@@ -1358,6 +1367,7 @@ void _validatePluginTemplates(
   Map<String, Uint8List> resources, {
   required String operation,
   required int schemaVersion,
+  required bool allowObjectPath,
 }) {
   final credentialDelete = operation == 'delete' && available.isNotEmpty;
   if (node is Map) {
@@ -1369,6 +1379,7 @@ void _validatePluginTemplates(
         resources,
         operation: operation,
         schemaVersion: schemaVersion,
+        allowObjectPath: allowObjectPath,
       );
     }
   } else if (node is List) {
@@ -1380,6 +1391,7 @@ void _validatePluginTemplates(
         resources,
         operation: operation,
         schemaVersion: schemaVersion,
+        allowObjectPath: allowObjectPath,
       );
     }
   } else if (node is String) {
@@ -1416,6 +1428,7 @@ void _validatePluginTemplates(
                   'file.mime',
                   'file.bytes',
                   'file.base64',
+                  if (allowObjectPath) 'file.objectPath',
                   if (schemaVersion == 1) 'file.path',
                 }.contains(ref) ||
             ref.startsWith('upload.') &&

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:mime/mime.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import 'package:picora/legacy/album/album_sql.dart';
@@ -13,6 +14,7 @@ import 'package:picora/legacy/utils/deleter.dart';
 import 'package:picora/legacy/utils/uploader.dart';
 
 import '../diagnostics.dart';
+import '../filename_template.dart';
 import 'plugin_manifest.dart';
 import 'plugin_protocol.dart';
 
@@ -46,6 +48,14 @@ class ProviderAdapter {
 class UploaderRegistry {
   final Map<String, ProviderAdapter> _providers = {};
   final PluginHttpRuntime runtime;
+  static const _nestedPathProviders = {
+    'aliyun',
+    'tencent',
+    'qiniu',
+    'upyun',
+    'aws',
+    'github',
+  };
 
   UploaderRegistry({PluginHttpRuntime? runtime})
     : runtime = runtime ?? PluginHttpRuntime() {
@@ -90,6 +100,18 @@ class UploaderRegistry {
 
   bool contains(String host) => _providers.containsKey(host);
   bool supportsDelete(String host) => _providers[host]?.delete != null;
+  bool supportsNestedPath(String host) {
+    final provider = _providers[host];
+    if (provider?.manifest != null) {
+      return provider!.manifest!.requires.contains('nested-path');
+    }
+    return _nestedPathProviders.contains(host);
+  }
+
+  String resolveName(String host, String name) {
+    if (!name.contains('/')) return name;
+    return supportsNestedPath(host) ? name : flattenFilenamePath(name);
+  }
 
   Future<dynamic> upload(
     String host, {
@@ -287,11 +309,13 @@ class PluginHttpRuntime {
     final mode = manifest.authMode(scoped['authMode']?.toString());
     final uploadSpec = mode?.upload ?? manifest.upload;
     final prepareSpec = [...manifest.prepare, ...?mode?.prepare];
+    final fileName = p.posix.basename(name);
     final context = _TemplateContext(
       config: scoped,
       upload: const {},
       filePath: path,
-      fileName: name,
+      fileName: fileName,
+      objectPath: name,
       fileBytes: await file.readAsBytes(),
       resources: manifest.resources,
     );
@@ -436,7 +460,14 @@ class PluginHttpRuntime {
         if (deleteKey != null) 'deleteKey': deleteKey,
         if (deleteUrl != null) 'deleteUrl': deleteUrl,
       });
-      return ['success', getFormatedUrl(url, name), url, key, thumbnail, url];
+      return [
+        'success',
+        getFormatedUrl(url, fileName),
+        url,
+        key,
+        thumbnail,
+        url,
+      ];
     }
     throw const HeroFailure('凭证刷新后上传仍失败');
   }
@@ -1054,6 +1085,7 @@ class _TemplateContext {
   }
 
   final String filePath, fileName;
+  final String objectPath;
   final List<int> fileBytes;
   final Map<String, List<int>> resources;
   late final String _uuid = const Uuid().v4();
@@ -1064,6 +1096,7 @@ class _TemplateContext {
     required this.upload,
     required this.filePath,
     required this.fileName,
+    this.objectPath = '',
     required this.fileBytes,
     this.resources = const {},
     Map<String, Map<String, dynamic>>? steps,
@@ -1118,6 +1151,7 @@ class _TemplateContext {
     upload: upload,
     filePath: filePath,
     fileName: fileName,
+    objectPath: objectPath,
     fileBytes: fileBytes,
     resources: resources,
     steps: steps,
@@ -1190,6 +1224,7 @@ class _TemplateContext {
     if (key == 'time.unix') return _millis ~/ 1000;
     if (key == 'file.path') return filePath;
     if (key == 'file.name') return fileName;
+    if (key == 'file.objectPath') return objectPath;
     if (key == 'file.bytes') return fileBytes;
     if (key == 'file.base64') return base64Encode(fileBytes);
     if (key == 'file.mime') {

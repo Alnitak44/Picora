@@ -95,11 +95,12 @@ Future<dynamic> upload(
   PluginHttpRuntime runtime, {
   PicoraPluginManifest? plugin,
   String group = 'A',
+  String name = 'pixel.png',
   Map<String, dynamic> config = const {},
 }) => runtime.upload(
   plugin ?? manifest(),
   path: File('artifacts/plugin-v2.png').absolute.path,
-  name: 'pixel.png',
+  name: name,
   config: config,
   configurationId: group,
 );
@@ -296,6 +297,31 @@ Map<String, dynamic> responseTemplateProgram() {
       r'${normalizeBaseUrl(config.cdnBase)}/${response.url}';
   return p;
 }
+
+Map<String, dynamic> nestedPathProgram() => {
+  'schemaVersion': 2,
+  'requires': ['nested-path'],
+  'permissions': {
+    'network': ['api.example.test'],
+    'readSelectedFile': true,
+  },
+  'config': [],
+  'upload': {
+    'method': 'POST',
+    'url': 'https://api.example.test/upload',
+    'body': {
+      'type': 'multipart',
+      'fileField': 'image',
+      'fields': {'key': r'${file.objectPath}', 'displayName': r'${file.name}'},
+    },
+    'response': {
+      'url': 'url',
+      'successStatuses': [200],
+      'success': {'path': 'ok', 'equals': true},
+      'errorMessage': 'message',
+    },
+  },
+};
 
 Map<String, dynamic> deleteCredentialProgram() {
   final p = program();
@@ -1516,6 +1542,41 @@ void main() {
       missingConfig['upload']['response']['urlTemplate'] =
           r'${config.missing}/${response.url}';
       expect(() => manifest(missingConfig), throwsA(isA<HeroFailure>()));
+    },
+  );
+
+  test(
+    'nested-path exposes the relative object path while keeping basename',
+    () async {
+      final plugin = manifest(nestedPathProgram());
+      final runtime = PluginHttpRuntime(
+        dio: transport((o) {
+          final form = o.data as FormData;
+          expect(
+            form.fields.firstWhere((field) => field.key == 'key').value,
+            '2026/photo.png',
+          );
+          expect(
+            form.fields.firstWhere((field) => field.key == 'displayName').value,
+            'photo.png',
+          );
+          expect(form.files.single.value.filename, 'photo.png');
+          return reply(o, {
+            'ok': true,
+            'url': 'https://i.imgs.ovh/2026/photo.png',
+          });
+        }),
+      );
+      final result = await upload(
+        runtime,
+        plugin: plugin,
+        name: '2026/photo.png',
+      );
+      expect(result[0], 'success');
+
+      final missingCapability = nestedPathProgram();
+      (missingCapability['requires'] as List).clear();
+      expect(() => manifest(missingCapability), throwsA(isA<HeroFailure>()));
     },
   );
 
